@@ -20,6 +20,7 @@ import time
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 
+from agent_core import DEFAULT_OLLAMA_MODEL
 from codebase import Repo
 from code_intelligence import build_intelligence, investigate
 from hierarchical_knowledge import build_snapshot_tree
@@ -92,7 +93,7 @@ def _declaration_claims(repo, spans, *, limit=2):
 
 
 def run_benchmark(project: Path, history_db: Path, output: Path,
-                  *, model_name="qwen3:0.6b", host="http://127.0.0.1:11434",
+                  *, model_name=DEFAULT_OLLAMA_MODEL, host="http://127.0.0.1:11434",
                   num_ctx=2048,max_calls=36, summary_calls=6,refresh_calls=4,
                   questions_limit=2, max_steps=2, summary_path="excel_optimized.py",
                   expected_commit=PINNED_B, revision=None,
@@ -277,7 +278,7 @@ def main(argv=None):
     p.add_argument("--project",required=True,type=Path)
     p.add_argument("--history-db",required=True,type=Path)
     p.add_argument("--out",required=True,type=Path)
-    p.add_argument("--model",default="qwen3:0.6b")
+    p.add_argument("--model",default=DEFAULT_OLLAMA_MODEL)
     p.add_argument("--host",default="http://127.0.0.1:11434")
     p.add_argument("--num-ctx",type=int,default=2048)
     p.add_argument("--max-calls",type=int,default=36)
