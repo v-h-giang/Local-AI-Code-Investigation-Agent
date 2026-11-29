@@ -43,6 +43,8 @@ def _summarize(source: str, *, context: str, llm, budget, limit: int) -> str:
     user=("Summarize this "+context+" concisely, preserving function names, "
           "boundaries and uncertainties. Output plain text.")
     response,allocation=budget.safe_call(llm,system=system,user=user,source=source)
+    if allocation.truncated:
+        raise ValueError("Source unit exceeds model context; no partial semantic summary")
     text=str(response.get("content") or "").strip()
     if not text:
         raise ValueError("LLM did not return a summary")
@@ -89,8 +91,35 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         raise ValueError("Tree exceeds max_nodes; nothing was written")
     revision_key=_safe_id(revision)
     prefix=f"k:{snapshot_id}:{revision_key}:"
-    counter={"nodes_created":0,"nodes_reused":0,"llm_calls":0}
+    expected=1+len(modules)+sum(bool(x) for x in partitioned.values())+sum(
+        len(x) for x in partitioned.values())
+    with closing(sqlite3.connect(store.db_path)) as existing_db:
+        existing_nodes=existing_db.execute(
+            "SELECT count(*) FROM knowledge_tree_nodes WHERE node_id LIKE ?",
+            (prefix+"%",)).fetchone()[0]
+    if existing_nodes:
+        if existing_nodes!=expected:
+            raise ValueError("A partial tree revision exists; choose a new revision or repair it")
+        return {"snapshot_id":snapshot_id,"revision":revision,
+                "source_files":len(files),"source_segments":sum(len(x) for x in partitioned.values()),
+                "nodes_total":expected,"source_coverage":"full-within-snapshot",
+                "summary_mode":"reused-existing-revision",
+                "nodes_created":0,"nodes_reused":existing_nodes,"llm_calls":0,
+                "llm_summaries":0}
+    counter={"nodes_created":0,"nodes_reused":0,"llm_calls":0,"llm_summaries":0}
+    def try_llm(source, context, fallback):
+        if llm is None or counter["llm_calls"]>=max_llm_calls:
+            return fallback,"T1"
+        counter["llm_calls"]+=1  # count failed calls toward the hard cap too
+        try:
+            rendered=_summarize(source,context=context,llm=llm,
+                                budget=context_budget,limit=summary_chars)
+            counter["llm_summaries"]+=1
+            return rendered,"T3"
+        except (ValueError,TypeError,RuntimeError):
+            return fallback,"T1"
     summaries={}
+    file_tiers={}
     segments={}
     for path in files:
         parts=partitioned[path]
@@ -101,38 +130,54 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                            (" | Symbols: "+", ".join(part.symbol_hints[:6])
                             if part.symbol_hints else ""))
             evidence=[{"path":path,"start_line":part.start_line,"end_line":part.end_line}]
-            summary=deterministic[:summary_chars]
-            tier="T1"
-            if llm is not None and counter["llm_calls"]<max_llm_calls:
-                numbered=part.numbered_text
-                try:
-                    summary=_summarize(numbered,context=title,llm=llm,
-                                       budget=context_budget,limit=summary_chars)
-                    counter["llm_calls"]+=1
-                    tier="T3"
-                except (ValueError,TypeError,RuntimeError):
-                    # Grounded metadata fallback; never pretend LLM succeeded.
-                    summary=deterministic[:summary_chars]
+            summary,tier=try_llm(part.numbered_text,title,
+                                  deterministic[:summary_chars])
             rendered.append((part,summary,tier,evidence))
         segments[path]=rendered
-        summaries[path]=_excerpt("\n".join(
+        child_summaries="\n".join(
             f"{part.start_line}-{part.end_line}: {summary}"
-            for part,summary,_,_ in rendered),summary_chars)
+            for part,summary,_,_ in rendered)
+        fallback=_excerpt(child_summaries,summary_chars) or ("File "+path)[:summary_chars]
+        summaries[path],file_tiers[path]=try_llm(
+            child_summaries,"file "+path,fallback)
+    module_summaries={}
+    module_tiers={}
+    module_evidence={}
+    for module in modules:
+        selected=[path for path in files
+                  if str(Path(path).parent).replace("\\","/")==module]
+        child_summaries="\n".join(f"{path}: {summaries[path]}" for path in selected)
+        fallback=_excerpt("Module "+module+"\n"+child_summaries,
+                          summary_chars) or ("Module "+module)
+        module_summaries[module],module_tiers[module]=try_llm(
+            child_summaries,"module "+module,fallback)
+        module_evidence[module]=[
+            {"path":path,"start_line":1,"end_line":
+             len(_decode(store.read_raw(snapshot_id,path)).splitlines())}
+            for path in selected
+            if _decode(store.read_raw(snapshot_id,path)).splitlines()
+        ]
     project_id=prefix+"project"
-    root_summary=_excerpt("Repository snapshot "+str(snapshot_id)+
-                          "\nSource files: "+str(len(files)),summary_chars)
+    root_fallback=_excerpt("Repository snapshot "+str(snapshot_id)+
+                           "\nSource files: "+str(len(files)),summary_chars)
+    root_input="\n".join(f"{name}: {value}" for name,value in module_summaries.items())
+    root_summary,root_tier=try_llm(root_input,"repository",root_fallback)
+    all_evidence=[ev for rows in module_evidence.values() for ev in rows]
     specs=[{"node_id":project_id,"snapshot_id":snapshot_id,
-            "node_kind":"project","trust_tier":"T1","summary":root_summary}]
+            "node_kind":"project","trust_tier":root_tier,
+            "status":"source_bound" if root_tier=="T3" and all_evidence else "pending",
+            "evidence":all_evidence if root_tier=="T3" else [],
+            "summary":root_summary}]
     module_ids={}
     for module in modules:
         node_id=prefix+"module:"+_safe_id(module)
         module_ids[module]=node_id
         specs.append({"node_id":node_id,"snapshot_id":snapshot_id,
-                      "node_kind":"module","trust_tier":"T1",
-                      "summary":_excerpt("Module "+module+" | files: "+
-                                         ", ".join(x for x in files
-                                                   if str(Path(x).parent).replace("\\","/")==module),
-                                         summary_chars),"parent_id":project_id})
+                      "node_kind":"module","trust_tier":module_tiers[module],
+                      "status":"source_bound" if module_tiers[module]=="T3" and module_evidence[module] else "pending",
+                      "evidence":module_evidence[module] if module_tiers[module]=="T3" else [],
+                      "summary":module_summaries[module],
+                      "parent_id":project_id})
     for path in files:
         module=str(Path(path).parent).replace("\\","/")
         file_id=prefix+"file:"+_safe_id(path)
@@ -142,7 +187,7 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
             continue
         evidence=[{"path":path,"start_line":1,"end_line":len(lines)}]
         specs.append({"node_id":file_id,"snapshot_id":snapshot_id,
-                      "node_kind":"file","trust_tier":"T1","status":"source_bound",
+                      "node_kind":"file","trust_tier":file_tiers[path],"status":"source_bound",
                       "summary":summaries[path] or ("File "+path)[:summary_chars],
                       "parent_id":module_ids[module],"path":path,
                       "start_line":1,"end_line":len(lines),"evidence":evidence})
