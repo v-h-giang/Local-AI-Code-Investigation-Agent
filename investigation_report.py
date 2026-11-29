@@ -508,6 +508,30 @@ def _save_markdown(dest, investigation_id, question, result, evidence, rejected,
     if rejected:
         lines += ['## References không hợp lệ / ngoài phạm vi', '',
                   *[f'- `{r}`' for r in rejected[:15]], '']
+    feedback = result.get('investigation_feedback')
+    if isinstance(feedback,dict):
+        lines += ['## Investigation Feedback', '',
+                  'Phiên bản mã nguồn đang điều tra: ' +
+                  str(feedback.get('target_snapshot','unknown')), '',
+                  'Tri thức từ phiên bản cũ chỉ là tham khảo lịch sử; '
+                  'không được coi là citation cho phiên bản mới.', '']
+        for record in (feedback.get('conflicts') or [])[:40]:
+            if isinstance(record,dict):
+                lines.append('- **' + str(record.get('status','open')) + '** ' +
+                             str(record.get('subject_type','')) + ': ' +
+                             str(record.get('subject_id','')) + ' — ' +
+                             str(record.get('issue','')) + '; ' +
+                             str(record.get('question','')))
+        if not feedback.get('conflicts'):
+            lines.append('Không có khác biệt A/B đã đăng ký.')
+        lines += ['', '### Các câu hỏi chưa giải quyết', '']
+        lines.extend('- ' + str(question) for question in
+                     (feedback.get('unresolved_questions') or [])[:40])
+        if not feedback.get('unresolved_questions'):
+            lines.append('Không có câu hỏi chưa giải quyết được đăng ký.')
+        lines += ['', '### Cập nhật tri thức cần thực hiện', '',
+                  '- Nút đang chờ tái kiểm chứng: ' +
+                  str(len(feedback.get('rebuild_queue') or [])), '']
     lines += ['## Giới hạn cần xác minh tiếp', '',
               '- Kiểm tra cấu hình runtime, dependency injection, reflection và SQL động nếu cần.',
               '- Các source file chưa được index có thể chưa xuất hiện trong báo cáo.',
