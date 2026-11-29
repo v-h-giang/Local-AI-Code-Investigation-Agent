@@ -111,24 +111,24 @@ def _tool_execute(repo, action):
 
 
 def _named_implementation_action(repo, question):
-    """Find a named function definition in the existing static index.
+    """Locate a uniquely named implementation from the static index.
 
-    No benchmark labels, guessed filenames or model-generated paths are used.
-    Ambiguous or stale definitions fall back to the ordinary retrieval plan.
+    The index only suggests the location; an actual source read validates it.
+    Never use benchmark gold labels, guessed paths or model-generated files.
     """
     match=re.search(
         r"\b(?:how|where|what)\s+(?:does|do|is|are)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
-        question, flags=re.I)
+        question,flags=re.I)
     if match is None:
         return None
     name=match.group(1)
     try:
         from code_intelligence import symbol_query
         definitions=symbol_query(repo,name,limit=20).get('definitions',[])
-        compatible=[]
+        actions={}
         for row in definitions:
-            if row.get('name') != name or row.get('kind') not in (
-                    'function','method','subroutine','procedure'):
+            if (row.get('name') != name or row.get('kind') not in
+                    ('function','method','subroutine','procedure')):
                 continue
             path=row.get('path')
             line=row.get('line')
@@ -138,24 +138,20 @@ def _named_implementation_action(repo, question):
                                      'start_line':line,'end_line':line+99})
             if action is None:
                 continue
-            # Check the current actual source declaration, not only the index.
             definition=repo.read_file(path,line,line)
             if not re.search(r"\b"+re.escape(name)+r"\s*\(",definition):
                 continue
-            compatible.append(action)
-        if len(compatible)!=1:
-            return None
-        return compatible[0]
+            actions[(path,line)]=action
+        return next(iter(actions.values())) if len(actions)==1 else None
     except (OSError,ValueError,KeyError,TypeError,RuntimeError):
         return None
 
 
 def _implementation_source_window(value, question, max_chars):
-    """Extract complete original lines from across a bounded implementation.
+    """Extract exact, complete source lines from one bounded implementation.
 
-    The excerpt is explicitly non-contiguous. It never paraphrases source or
-    treats omitted lines as citations. The first declaration line is retained
-    when possible, followed by question-relevant control-flow lines.
+    The output is noncontiguous when needed and includes only citable lines
+    the model actually sees. Never splice or truncate a source line.
     """
     numbered=[]
     for raw in value.get('content','').splitlines():
@@ -164,62 +160,20 @@ def _implementation_source_window(value, question, max_chars):
             numbered.append((int(match.group(1)),raw))
     if not numbered:
         return {'path':value.get('path',''),'content':'','source_refs':[]}
-    # Never blend a following top-level Python function into this citation
-    # window. Nested blocks remain part of the selected implementation.
-    if value.get('path','').endswith(('.py','.pyi')) and numbered:
-        first=re.match(r'^\\s*\\d+ \\| (.*)
-    terms -= {'what','when','where','which','with','from','that','this','does',
-              'have','into','about','using','would','should','could','your'}
-    controls=re.compile(
-        r'\b(?:if|elif|else|for|while|try|except|catch|return|raise|throw|'
-        r'finally|yield|switch|case|call|with|await)\b')
-    def relevance(i):
-        line=numbered[i][1].lower()
-        score=2*sum(t in line for t in terms)
-        if controls.search(line):
-            score+=3
-        if re.search(r'\b(?:raise|throw|except|catch|return)\b',line):
-            score+=2
-        if re.search(r'\b(?:def|subroutine|function)\b',line):
-            score+=1
-        return score
-    order=sorted(range(1,len(numbered)),key=lambda i:(-relevance(i),i))
-    # Preserve the start and spread important body evidence across the range.
-    selected={0}
-    for index in order:
-        if len(selected)>=26:
-            break
-        selected.add(index)
-        if index>0 and len(selected)<26 and relevance(index)>2:
-            selected.add(index-1)
-    selected_sorted=sorted(selected)
-    while selected_sorted:
-        subset=[numbered[i] for i in selected_sorted]
-        refs=[f'{value["path"]}:{n}' for n,_ in subset]
-        result={'path':value['path'],
-                'content':'\n'.join(raw for _,raw in subset),
-                'visible_refs':refs,'source_refs':refs,
-                'non_contiguous':len(subset)!=len(numbered),
-                'excerpt_kind':'exact_implementation_lines'}
-        if len(json.dumps(result,ensure_ascii=False))<=max_chars:
-            return result
-        # Never truncate source text mid-line; drop a low-priority body line.
-        drop=max(selected_sorted[1:],key=lambda i:(-relevance(i),i)) if len(selected_sorted)>1 else selected_sorted[0]
-        selected_sorted.remove(drop)
-    return {'path':value['path'],'content':'','source_refs':[]}
 
-
-,numbered[0][1])
-        declaration=first.group(1) if first else ''
-        if re.match(r'^\\s*(?:async\\s+)?def\\s+',declaration):
-            indent=len(declaration)-len(declaration.lstrip())
+    # Do not borrow lines from the following top-level Python function.
+    if value.get('path','').endswith(('.py','.pyi')):
+        first=numbered[0][1].split(' | ',1)[1]
+        if re.match(r'^\s*(?:async\s+)?def\s+',first):
+            base_indent=len(first)-len(first.lstrip())
             for i,(_,raw) in enumerate(numbered[1:],1):
-                line=raw.split(' | ',1)[1] if ' | ' in raw else ''
+                line=raw.split(' | ',1)[1]
                 if (line.strip()
-                    and len(line)-len(line.lstrip())<=indent
-                    and not line.lstrip().startswith('#')):
+                        and len(line)-len(line.lstrip())<=base_indent
+                        and not line.lstrip().startswith('#')):
                     numbered=numbered[:i]
                     break
+
     terms=set(re.findall(r'[a-z0-9_]{4,}',question.lower()))
     terms -= {'what','when','where','which','with','from','that','this','does',
               'have','into','about','using','would','should','could','your'}
@@ -228,7 +182,7 @@ def _implementation_source_window(value, question, max_chars):
         r'finally|yield|switch|case|call|with|await)\b')
     def relevance(i):
         line=numbered[i][1].lower()
-        score=2*sum(t in line for t in terms)
+        score=2*sum(term in line for term in terms)
         if controls.search(line):
             score+=3
         if re.search(r'\b(?:raise|throw|except|catch|return)\b',line):
@@ -236,8 +190,8 @@ def _implementation_source_window(value, question, max_chars):
         if re.search(r'\b(?:def|subroutine|function)\b',line):
             score+=1
         return score
+
     order=sorted(range(1,len(numbered)),key=lambda i:(-relevance(i),i))
-    # Preserve the start and spread important body evidence across the range.
     selected={0}
     for index in order:
         if len(selected)>=26:
@@ -245,20 +199,19 @@ def _implementation_source_window(value, question, max_chars):
         selected.add(index)
         if index>0 and len(selected)<26 and relevance(index)>2:
             selected.add(index-1)
-    selected_sorted=sorted(selected)
-    while selected_sorted:
-        subset=[numbered[i] for i in selected_sorted]
-        refs=[f'{value["path"]}:{n}' for n,_ in subset]
+    indices=sorted(selected)
+    while indices:
+        excerpt=[numbered[i] for i in indices]
+        refs=[f'{value["path"]}:{line}' for line,_ in excerpt]
         result={'path':value['path'],
-                'content':'\n'.join(raw for _,raw in subset),
+                'content':'\n'.join(raw for _,raw in excerpt),
                 'visible_refs':refs,'source_refs':refs,
-                'non_contiguous':len(subset)!=len(numbered),
+                'non_contiguous':len(excerpt)!=len(numbered),
                 'excerpt_kind':'exact_implementation_lines'}
         if len(json.dumps(result,ensure_ascii=False))<=max_chars:
             return result
-        # Never truncate source text mid-line; drop a low-priority body line.
-        drop=max(selected_sorted[1:],key=lambda i:(-relevance(i),i)) if len(selected_sorted)>1 else selected_sorted[0]
-        selected_sorted.remove(drop)
+        drop=max(indices[1:],key=lambda i:(-relevance(i),i)) if len(indices)>1 else indices[0]
+        indices.remove(drop)
     return {'path':value['path'],'content':'','source_refs':[]}
 
 
