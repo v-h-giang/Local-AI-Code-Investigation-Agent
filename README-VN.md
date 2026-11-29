@@ -67,7 +67,7 @@ py -3 agent.py --project "D:\Work\LegacyProject" architecture --auto-investigate
 py -3 agent.py --project "D:\Work\LegacyProject" synthesize --out "D:\AgentOutput\architecture"
 ```
 
-> **Cài đặt lần đầu:** Cần [Python 3.11+](https://www.python.org/downloads/windows/) và [Ollama trên Windows](https://ollama.com/download/windows), sau đó chạy `ollama pull qwen3:8b`. Không cần Node.js hoặc cloud AI. Lệnh `architecture` không kèm cờ AI vẫn chạy không cần Qwen.
+> **Cài đặt lần đầu:** Cần [Python 3.11+](https://www.python.org/downloads/windows/) và [Ollama trên Windows](https://ollama.com/download/windows), sau đó chạy `ollama pull nemotron-3.5-bolt:e4b`. Không cần Node.js hoặc cloud AI. Lệnh `architecture` không kèm cờ AI vẫn chạy không cần Qwen.
 
 ## Thiết lập môi trường Python lần đầu (Windows PowerShell)
 
@@ -79,7 +79,7 @@ Chạy một lần trong thư mục repository (chạy lại cũng an toàn):
 
 Nếu PowerShell chặn script, dùng `powershell -ExecutionPolicy Bypass -File .\setup.ps1`. Script cần Python 3.11+, tạo `.venv`, kiểm tra import các module chính, **không tự tải model Ollama**. Ứng dụng cơ bản không cần cài package pip bên ngoài.
 
-Tùy chọn: `-PullModel` (tải `qwen3:8b`, cần Ollama), `-WithTreeSitter` (parser tùy chọn), `-RunTests` (chạy unit test).
+Tùy chọn: `-PullModel` (tải `nemotron-3.5-bolt:e4b`, cần Ollama), `-WithTreeSitter` (parser tùy chọn), `-RunTests` (chạy unit test).
 
 Không cần activate, có thể chạy trực tiếp:
 
@@ -99,7 +99,7 @@ cd Local-AI-Code-Investigation-Agent
 py -3 --version
 
 # Chỉ cần khi sử dụng chức năng AI
-ollama pull qwen3:8b
+ollama pull nemotron-3.5-bolt:e4b
 ollama list
 
 # Kiểm tra kết nối và thử sinh phản hồi
@@ -155,10 +155,10 @@ py -3 agent.py --project "D:\Work\LegacyProject" investigate "Truy vết luồng
 py -3 agent.py --project "D:\Work\LegacyProject" architecture --auto-investigate-top 5 --non-diagram --out "D:\AgentOutput\architecture"
 ```
 
-Tham số **chung** phải đặt **trước tên lệnh**: `--model` (mặc định `qwen3:8b`), `--host` (`http://127.0.0.1:11434`), `--num-ctx` (`2048`), `--timeout` (`240` giây). Tham số riêng như `--out`, `--budget`, `--max-steps`, `--max-llm-calls` đặt **sau tên lệnh**.
+Tham số **chung** phải đặt **trước tên lệnh**: `--model` (mặc định `nemotron-3.5-bolt:e4b`), `--host` (`http://127.0.0.1:11434`), `--num-ctx` (`2048`), `--timeout` (`240` giây). Tham số riêng như `--out`, `--budget`, `--max-steps`, `--max-llm-calls` đặt **sau tên lệnh**.
 
 ```powershell
-py -3 agent.py --project "D:\Work\LegacyProject" --model qwen3:8b --num-ctx 2048 architecture --auto-investigate-top max --out "D:\AgentOutput\architecture"
+py -3 agent.py --project "D:\Work\LegacyProject" --model nemotron-3.5-bolt:e4b --num-ctx 2048 architecture --auto-investigate-top max --out "D:\AgentOutput\architecture"
 ```
 
 Một lần `investigate` mặc định có `--max-steps 4`, `--review-rounds 1` và `--max-llm-calls 80`. Xếp hạng câu hỏi mặc định 2 lượt và tổng hợp có 2 lượt review. Các lời gọi Qwen được xử lý tuần tự để phù hợp máy hạn chế RAM; workflow có checkpoint và tái sử dụng cache khi có thể.
@@ -254,7 +254,7 @@ Python quản lý index, duyệt graph, bằng chứng `file:line`, checkpoint v
 | Triệu chứng | Kiểm tra |
 |---|---|
 | Không kết nối được Ollama | Mở Ollama, chạy `ollama list`, `doctor --probe` |
-| Chưa có model | `ollama pull qwen3:8b` hoặc chọn model đã tải bằng `--model` |
+| Chưa có model | `ollama pull nemotron-3.5-bolt:e4b` hoặc chọn model đã tải bằng `--model` |
 | Lâu sau bước FE/BE/DB | Xem log `[Suggestions]`, `[Intelligence]`, Qwen ranking; v4.16.1 đã tối ưu FTS và tái sử dụng graph |
 | RAM thiếu / model quá chậm | Giữ `--num-ctx 2048`; thử Top 1 hoặc Top 5 trước `max` |
 | Chưa có intelligence index | Chạy `architecture` hoặc `intelligence` với đúng `--out` |
@@ -292,3 +292,6 @@ Các tài liệu sau **giữ nguyên ngôn ngữ hiện tại**, không bị d�
 - [v4 Legacy](README_V4.md)
 
 **Bản hướng dẫn chính hiện tại: v4.17.** Khi tài liệu cũ mâu thuẫn với CLI hiện tại, ưu tiên `py -3 agent.py --help` và `--help` của lệnh tương ứng.
+
+
+**Quy tắc model suy luận (2026-11-29):** Nemotron `nemotron-3.5-bolt:e4b` mặc định cho các lệnh AI. Model Qwen 8B cũ bị chặn khi chạy; có thể chọn `qwen3:4b` cho máy RAM ít. Ứng dụng kiểm tra RAM khả dụng lúc khởi động và định kỳ 30 giây; khi RAM khả dụng ≤ 5 GiB sẽ cảnh báo mà không tự đổi model. Model embedding là cấu hình riêng.
