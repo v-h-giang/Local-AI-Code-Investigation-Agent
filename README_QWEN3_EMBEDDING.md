@@ -45,7 +45,7 @@ py -3 semantic_retrieval.py search --project "D:\\Work\\LegacyProject" --intelli
 Run the existing agent with embedding retrieval enabled:
 
 ```powershell
-py -3 semantic_agent.py --semantic-db "D:\\AgentOutput\\architecture\\middle-files\\qwen3_embed.sqlite" --project "D:\\Work\\LegacyProject" --model qwen3:8b investigate "Where is workflow checkpoint restoration implemented?" --report-format md
+py -3 semantic_agent.py --semantic-db "D:\\AgentOutput\\architecture\\middle-files\\qwen3_embed.sqlite" --project "D:\\Work\\LegacyProject" --model nemotron-3.5-bolt:e4b investigate "Where is workflow checkpoint restoration implemented?" --report-format md
 ```
 
 Leave the ordinary `agent.py` untouched to run the lexical baseline.
@@ -67,7 +67,7 @@ Do NOT fork branches just to change model tags. Keep the source, embedding DB, f
 
 ```powershell
 $env:LOCAL_CODE_AGENT_EMBEDDING_DB = (Resolve-Path "benchmark\\results").Path
-py -3 benchmark/run.py --suite repocontextbench --agent semantic_agent.py --model qwen3:8b --run-id qwen3_embedding_reasoning
+py -3 benchmark/run.py --suite repocontextbench --agent semantic_agent.py --model nemotron-3.5-bolt:e4b --run-id nemotron_embedding_reasoning_default
 py -3 benchmark/run.py --suite repocontextbench --agent semantic_agent.py --model nemotron-3.5-bolt:e4b --run-id nemotron_embedding_reasoning
 ```
 
