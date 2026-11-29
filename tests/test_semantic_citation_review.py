@@ -52,6 +52,34 @@ class CitationReviewTests(unittest.TestCase):
         self.assertEqual("invalid_judge_quote",result["results"][0]["status"])
         self.assertEqual(0,result["model_supported_count"])
 
+    def test_exact_multiline_quote_accepts_original_source_indentation(self):
+        self.source.write_text(
+            "def fee():\\n    if not values:\\n        return []\\n",
+            encoding="utf-8")
+        # Refresh immutable source snapshot with actual test fixture bytes.
+        snapshot=self.store.capture()
+        judge=FakeJudge(quote="if not values:\\n        return []")
+        result=review_claims(
+            self.repo,snapshot,
+            claims=[{"statement":"When empty, return an empty list.",
+                     "refs":["calc.py:2-3"]}],
+            llm=judge,version_db=self.db)
+        self.assertEqual("model_review_supported",result["results"][0]["status"])
+        self.assertEqual(1,judge.calls)
+
+    def test_multiline_quote_cannot_combine_unrelated_reference_ranges(self):
+        self.source.write_text(
+            "def fee():\\n    if not values:\\n        return []\\n",
+            encoding="utf-8")
+        snapshot=self.store.capture()
+        judge=FakeJudge(quote="if not values:\\n        return []")
+        result=review_claims(
+            self.repo,snapshot,
+            claims=[{"statement":"When empty, return an empty list.",
+                     "refs":["calc.py:2","calc.py:3"]}],
+            llm=judge,version_db=self.db)
+        self.assertEqual("invalid_judge_quote",result["results"][0]["status"])
+
     def test_version_changed_rejects_old_ref_without_model_call(self):
         self.source.write_text("def fee():\n    return 99\n",encoding="utf-8")
         self.store.capture()
