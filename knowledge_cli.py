@@ -28,6 +28,8 @@ def main(argv=None):
     build=sub.add_parser("tree-build")
     build.add_argument("--snapshot-id",type=int,required=True)
     build.add_argument("--revision",default="deterministic-v1")
+    build.add_argument("--path",action="append",dest="paths",default=None,
+                       help="Optional relative source path; repeat for selected files")
     build.add_argument("--max-lines",type=int,default=96)
     build.add_argument("--summary-chars",type=int,default=3000)
     build.add_argument("--max-nodes",type=int,default=100000)
@@ -72,7 +74,7 @@ def main(argv=None):
         result=build_snapshot_tree(repo,a.snapshot_id,version_db=a.history_db,
                revision=a.revision,max_lines=a.max_lines,max_nodes=a.max_nodes,
                summary_chars=a.summary_chars,llm=llm,context_budget=budget,
-               max_llm_calls=a.max_llm_calls)
+               max_llm_calls=a.max_llm_calls,paths=a.paths)
     elif a.command=="tree-search":
         result=knowledge_navigation(repo,a.query,snapshot_id=a.snapshot_id,
                                     version_db=a.history_db)
