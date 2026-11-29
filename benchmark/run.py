@@ -557,7 +557,7 @@ def main(argv=None):
     p.add_argument('--repocontextbench-path', type=Path)
     p.add_argument('--stackrepoqa-path', type=Path)
     p.add_argument('--agent', type=Path, default=ROOT / 'agent.py')
-    p.add_argument('--model', default='qwen3:8b')
+    p.add_argument('--model', default='nemotron-3.5-bolt:e4b')
     p.add_argument('--host', default='http://127.0.0.1:11434')
     p.add_argument('--max-steps', type=int, default=4)
     p.add_argument('--review-rounds', type=int, default=1)
@@ -574,6 +574,8 @@ def main(argv=None):
     p.add_argument('--retry-failed', action='store_true',
                    help='With --resume, rerun only failed cases lacking recoverable machine JSON')
     args = p.parse_args(argv)
+    if args.model.strip().lower() == 'qwen3:8b':
+        p.error('qwen3:8b is retired. Use Nemotron (default) or qwen3:4b.')
     if args.llm_timeout < 1 or args.timeout < 1:
         p.error('--llm-timeout and --timeout must be positive seconds')
     cases = [c for c in read_cases() if args.suite == 'all' or c['suite'] == args.suite]
