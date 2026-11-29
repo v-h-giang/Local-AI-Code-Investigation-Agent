@@ -116,7 +116,7 @@ py -3 agent.py --project "D:\Work\LegacyProject" architecture --auto-investigate
 py -3 agent.py --project "D:\Work\LegacyProject" synthesize --out "D:\AgentOutput\architecture"
 ```
 
-> **First-time setup:** Install [Python 3.11+](https://www.python.org/downloads/windows/) and [Ollama for Windows](https://ollama.com/download/windows), then run `ollama pull qwen3:8b`. No Node.js, cloud LLM or external AI API is needed. Plain `architecture` runs without Qwen.
+> **First-time setup:** Install [Python 3.11+](https://www.python.org/downloads/windows/) and [Ollama for Windows](https://ollama.com/download/windows), then run `ollama pull nemotron-3.5-bolt:e4b`. No Node.js, cloud LLM or external AI API is needed. Plain `architecture` runs without Qwen.
 
 ## First-run Python environment (Windows PowerShell)
 
@@ -128,7 +128,7 @@ Create a local virtual environment once (safe to repeat):
 
 If PowerShell blocks local scripts, use `powershell -ExecutionPolicy Bypass -File .\setup.ps1` from the project directory. The script requires Python 3.11+, verifies core module imports, and **does not** download models or require Ollama for static analysis. No third-party pip dependencies are required by default.
 
-Optional flags: `-PullModel` (download `qwen3:8b`, requires installed/running Ollama), `-WithTreeSitter` (optional language parser), and `-RunTests`.
+Optional flags: `-PullModel` (download `nemotron-3.5-bolt:e4b`, requires installed/running Ollama), `-WithTreeSitter` (optional language parser), and `-RunTests`.
 
 ### Hardware-aware Ollama environment (Windows)
 
@@ -145,7 +145,7 @@ Optional flags: `-PullModel` (download `qwen3:8b`, requires installed/running Ol
 
 Default mode `Auto` prefers CUDA on NVIDIA, enables Vulkan + `OLLAMA_IGPU_ENABLE=1` on Intel integrated graphics, and preserves Ollama's native backend discovery for AMD/unknown devices. `CPU` sets `CUDA_VISIBLE_DEVICES=-1`, `ROCR_VISIBLE_DEVICES=-1`, `GGML_VK_VISIBLE_DEVICES=-1`, `OLLAMA_VULKAN=0` and `OLLAMA_IGPU_ENABLE=0`; switching back to Auto/GPU **clears** those device masks. Python Unicode defaults: `PYTHONUTF8=1`, `PYTHONIOENCODING=utf-8`. Memory-friendly Ollama defaults: one parallel request, one loaded model, and default context 2048 for machines with <=24 GiB RAM; explicit pre-existing user context overrides are retained. `agent.py` separately supplies `--num-ctx 2048` by default; increase it explicitly only if resources allow.
 
-**Important:** the Ollama desktop application reads environment variables at startup. After changing setup modes, quit Ollama completely from the system tray, restart it, run `ollama run qwen3:8b "hello"`, and verify placement with `ollama ps`. A `100% GPU` placement indicator does not imply a particular inference speed; compare tokens/second. CPU/GPU variables do not retroactively affect an already-running Ollama service. GPU detection is heuristic and on Intel Iris Xe uses shared system memory.
+**Important:** the Ollama desktop application reads environment variables at startup. After changing setup modes, quit Ollama completely from the system tray, restart it, run `ollama run nemotron-3.5-bolt:e4b "hello"`, and verify placement with `ollama ps`. A `100% GPU` placement indicator does not imply a particular inference speed; compare tokens/second. CPU/GPU variables do not retroactively affect an already-running Ollama service. GPU detection is heuristic and on Intel Iris Xe uses shared system memory.
 
 Official docs: [Ollama environment variables on Windows](https://docs.ollama.com/faq#setting-environment-variables-on-windows) · [Ollama GPU support](https://docs.ollama.com/gpu).
 
@@ -168,7 +168,7 @@ cd Local-AI-Code-Investigation-Agent
 py -3 --version
 
 # Only needed for AI-powered workflows
-ollama pull qwen3:8b
+ollama pull nemotron-3.5-bolt:e4b
 ollama list
 
 # Check the connection and run a tiny generation
@@ -226,10 +226,10 @@ py -3 agent.py --project "D:\Work\LegacyProject" investigate "Trace order submis
 py -3 agent.py --project "D:\Work\LegacyProject" architecture --auto-investigate-top 5 --non-diagram --out "D:\AgentOutput\architecture"
 ```
 
-Global options go **before** the command: `--model` (default `qwen3:8b`), `--host` (default `http://127.0.0.1:11434`), `--num-ctx` (default `2048`), and `--timeout` (default `240` seconds). Command-specific options such as `--out`, `--budget`, `--max-steps`, `--max-llm-calls` go **after** the command.
+Global options go **before** the command: `--model` (default `nemotron-3.5-bolt:e4b`), `--host` (default `http://127.0.0.1:11434`), `--num-ctx` (default `2048`), and `--timeout` (default `240` seconds). Command-specific options such as `--out`, `--budget`, `--max-steps`, `--max-llm-calls` go **after** the command.
 
 ```powershell
-py -3 agent.py --project "D:\Work\LegacyProject" --model qwen3:8b --num-ctx 2048 architecture --auto-investigate-top max --out "D:\AgentOutput\architecture"
+py -3 agent.py --project "D:\Work\LegacyProject" --model nemotron-3.5-bolt:e4b --num-ctx 2048 architecture --auto-investigate-top max --out "D:\AgentOutput\architecture"
 ```
 
 A single investigation defaults to `--max-steps 4`, `--review-rounds 1`, and `--max-llm-calls 80`. Question ranking defaults to 2 passes and final synthesis review to 2 passes. The automatic workflow runs local model calls sequentially and uses resumable checkpoints and cached results where supported.
@@ -325,7 +325,7 @@ Python handles indexing, graph traversal, file/line evidence, checkpoints and st
 | Symptom | What to check |
 |---|---|
 | Ollama unreachable | Start Ollama; run `ollama list` and `doctor --probe` |
-| Model not installed | Run `ollama pull qwen3:8b` or select a locally installed `--model` |
+| Model not installed | Run `ollama pull nemotron-3.5-bolt:e4b` or select a locally installed `--model` |
 | Slow after FE/BE/DB diagrams | Check `[Suggestions]`, `[Intelligence]` and Qwen-ranking progress logs. v4.16.1 optimizes FTS cleanup and graph reuse |
 | Out of memory / very slow inference | Keep `--num-ctx 2048`; start with Top 1 or Top 5 instead of `max` |
 | Intelligence index missing | Run `architecture` or `intelligence` using the same `--out` |
@@ -363,3 +363,6 @@ These documents remain in their existing languages and are **not replaced or tra
 - [v4 legacy overview/design workflow](README_V4.md)
 
 **Current guide:** v4.17. If older version notes conflict with the current CLI, use `py -3 agent.py --help` and the command-specific `--help` output as the source of truth.
+
+
+**Reasoning model policy (2026-11-29):** Nemotron `nemotron-3.5-bolt:e4b` is the default for every AI command. The retired 8B Qwen reasoning model is rejected by the CLI; `qwen3:4b` remains an optional lower-RAM override. Startup physical RAM and periodic checks every 30 s warn at or below 5 GiB available; model changes remain explicit. The embedding model is independent.
