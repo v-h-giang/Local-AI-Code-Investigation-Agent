@@ -321,6 +321,18 @@ def main(argv=None):
                         if base_id is not None and base_id!=new_id:
                             reviewer.compare(base_id,new_id)
                         result['investigation_feedback']=reviewer.feedback(new_id)
+                    if os.environ.get('LOCAL_CODE_AGENT_SEMANTIC_CITATION_REVIEW','0')=='1':
+                        from semantic_citation_review import review_claims
+                        from source_versions import SourceVersionStore
+                        version_db=os.environ.get('LOCAL_CODE_AGENT_VERSION_DB') or None
+                        snapshot=(source_context or {}).get('version_history') or {}
+                        snapshot_id=snapshot.get('snapshot_id')
+                        if snapshot_id is None:
+                            snapshot_id=SourceVersionStore(repo,version_db).capture()
+                        result['semantic_citation_review']=review_claims(
+                            repo,snapshot_id,answer=str(result.get('answer') or ''),
+                            llm=llm,version_db=version_db,num_ctx=a.num_ctx,
+                            max_claims=4)
                 from investigation_report import write_investigation
                 effective_status='insufficient-evidence' if result.get('answer_status')=='insufficient-evidence' else 'completed'
                 output=write_investigation(repo,a.out,result,question=a.question,status=effective_status,
