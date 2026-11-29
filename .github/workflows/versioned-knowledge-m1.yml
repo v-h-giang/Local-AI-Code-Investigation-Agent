@@ -22,6 +22,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: Source version and real index tests
-        run: python -m unittest tests.test_source_versions tests.test_versioned_intelligence tests.test_versioned_intelligence_integration tests.test_repository_knowledge_tree tests.test_versioned_relations tests.test_versioned_embeddings tests.test_hierarchical_knowledge tests.test_multiwindow_prefetch tests.test_historical_feedback tests.test_knowledge_investigation_integration tests.test_large_source_snapshot tests.test_knowledge_cli -v
+        run: python -m unittest tests.test_source_versions tests.test_versioned_intelligence tests.test_versioned_intelligence_integration tests.test_repository_knowledge_tree tests.test_versioned_relations tests.test_versioned_embeddings tests.test_hierarchical_knowledge tests.test_multiwindow_prefetch tests.test_historical_feedback tests.test_knowledge_investigation_integration tests.test_large_source_snapshot tests.test_knowledge_cli tests.test_semantic_citation_review tests.test_incremental_knowledge_refresh tests.test_ollama_observability tests.test_ollama_e2e_offline -v
       - name: Existing source-context regression
         run: python -m unittest tests.test_automatic_source_context -v
