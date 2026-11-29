@@ -190,7 +190,7 @@ class RepositoryKnowledgeTree:
             raise ValueError('A valid source snapshot ID is required')
         if not isinstance(query,str):
             raise ValueError('Search query must be text')
-        tokens = re.findall(r'[^\\W_]+',query.casefold(),flags=re.UNICODE)[:12]
+        tokens = re.findall(r'[^\W_]+',query.casefold(),flags=re.UNICODE)[:12]
         if not tokens:
             return []
         expression = ' OR '.join('"' + t.replace('"','""') + '"' for t in tokens)
