@@ -60,6 +60,22 @@ def _source_for_claim(repo, store, snapshot_id, ref, *, max_span=20):
             None)
 
 
+def _raw_cited_lines(prefixed_source: str) -> str:
+    """Reconstruct exact source lines without display-only file:line prefixes.
+
+    The reviewer sees `path:line code` for provenance, but an exact quote may
+    legitimately span several original code lines. Strip ONLY prefixes added
+    by _source_for_claim, preserving source indentation and newline positions.
+    """
+    lines=[]
+    for numbered in prefixed_source.split("\n"):
+        match=re.match(r"^.+?:[0-9]+ (.*)$",numbered)
+        if match is None:
+            return ""
+        lines.append(match.group(1))
+    return "\n".join(lines)
+
+
 def _parse_judge(content: str) -> dict:
     if not isinstance(content,str):
         raise ValueError("Judge answer is not text")
@@ -123,6 +139,7 @@ def review_claims(repo: Repo, snapshot_id: int, *,
             output.append(record)
             continue
         snippets=[]
+        raw_source_snippets=[]
         for ref in refs:
             if isinstance(ref,str):
                 match=_CITE.fullmatch(ref)
@@ -139,6 +156,7 @@ def review_claims(repo: Repo, snapshot_id: int, *,
                 record["citation_error"]=issue
                 break
             snippets.append(line)
+            raw_source_snippets.append(_raw_cited_lines(line))
             record["refs"].append(ref["path"]+":"+str(ref["start_line"])+
                                   ("-"+str(ref["end_line"])
                                    if ref["start_line"]!=ref["end_line"] else ""))
@@ -169,7 +187,8 @@ def review_claims(repo: Repo, snapshot_id: int, *,
             judge=_parse_judge(response.get("content",""))
             quote=judge["supporting_quote"]
             if judge["verdict"] in ("supported","contradicted") and (
-                    not quote or quote not in source):
+                    not quote or not any(
+                        quote in raw_source for raw_source in raw_source_snippets)):
                 record["status"]="invalid_judge_quote"
             else:
                 record["status"]="model_review_"+judge["verdict"]
