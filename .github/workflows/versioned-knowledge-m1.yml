@@ -1,0 +1,27 @@
+name: Versioned repository knowledge M1
+
+on:
+  push:
+    branches:
+      - feature/repository-knowledge-versioning
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Source version and real index tests
+        run: python -m unittest tests.test_source_versions tests.test_versioned_intelligence tests.test_versioned_intelligence_integration -v
+      - name: Existing source-context regression
+        run: python -m unittest tests.test_automatic_source_context -v
