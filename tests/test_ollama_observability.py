@@ -2,10 +2,16 @@
 from __future__ import annotations
 
 from io import BytesIO
+import inspect
+from pathlib import Path
+import shutil
+import subprocess
 import json
 import unittest
 from unittest.mock import patch
 
+from agent_core import DEFAULT_OLLAMA_MODEL, Ollama
+from benchmark.ollama_e2e import run_benchmark
 from ollama_observability import MeasuredOllama,MemorySampler
 
 
@@ -37,6 +43,19 @@ class OllamaObservabilityTests(unittest.TestCase):
         self.assertGreater(data["samples"],0)
         self.assertIn("double-count",data["caveat"])
         self.assertIn("minimum_mem_available_mib",data)
+
+    def test_benchmark_inherits_exact_app_reasoning_model(self):
+        self.assertEqual("qwen3:8b", DEFAULT_OLLAMA_MODEL)
+        self.assertEqual(DEFAULT_OLLAMA_MODEL,Ollama().model)
+        self.assertEqual(DEFAULT_OLLAMA_MODEL,MeasuredOllama().model)
+        self.assertEqual(DEFAULT_OLLAMA_MODEL,
+                         inspect.signature(run_benchmark).parameters["model_name"].default)
+
+    def test_debian_script_shell_syntax(self):
+        if not shutil.which("bash"):
+            self.skipTest("bash not installed")
+        script=Path(__file__).resolve().parents[1]/"scripts"/"debian_ollama_benchmark.sh"
+        subprocess.run(["bash","-n",str(script)],check=True,capture_output=True)
 
     def test_local_loopback_only(self):
         with self.assertRaises(ValueError):
