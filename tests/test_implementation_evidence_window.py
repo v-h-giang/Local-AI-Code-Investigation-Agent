@@ -55,5 +55,64 @@ class ImplementationSourceWindowTests(unittest.TestCase):
         self.assertNotIn("worker.py:8", result["source_refs"])
 
 
+    def test_implicit_question_reads_verified_definition(self):
+        import sqlite3
+        from unittest.mock import patch
+        from investigation_loop import _implicit_implementation_action
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE symbols (path TEXT,line INTEGER,name TEXT,kind TEXT)")
+        conn.executemany("INSERT INTO symbols VALUES (?,?,?,?)", [
+            ("technical_literals.py",61,"protected_spans","function"),
+            ("technical_literals.py",100,"split_styled_runs","function"),
+        ])
+
+        class Repo:
+            def read_file(self, path, first, last):
+                self_test.assertEqual(path,"technical_literals.py")
+                self_test.assertEqual(first,last)
+                return f"{first} | def protected_spans(text):"
+        self_test=self
+        with patch("code_intelligence._connect", return_value=conn):
+            action=_implicit_implementation_action(
+                Repo(), "How are protected technical literals located in source text?",
+                [{"path":"technical_literals.py","file_role":"implementation"}])
+        self.assertEqual(action["tool"],"read_source")
+        self.assertEqual(action["path"],"technical_literals.py")
+        self.assertEqual(action["start_line"],61)
+        self.assertEqual(action["end_line"],160)
+
+    def test_implicit_question_refuses_ambiguous_definitions(self):
+        import sqlite3
+        from unittest.mock import patch
+        from investigation_loop import _implicit_implementation_action
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE symbols (path TEXT,line INTEGER,name TEXT,kind TEXT)")
+        conn.executemany("INSERT INTO symbols VALUES (?,?,?,?)", [
+            ("technical_literals.py",61,"protected_spans","function"),
+            ("technical_literals.py",98,"protected_matches","function"),
+        ])
+
+        class Repo:
+            def read_file(self, path, first, last):
+                return (f"{first} | def protected_spans(text):" if first==61
+                        else f"{first} | def protected_matches(text):")
+        with patch("code_intelligence._connect", return_value=conn):
+            action=_implicit_implementation_action(
+                Repo(), "How are protected technical literals located in source text?",
+                [{"path":"technical_literals.py","file_role":"implementation"}])
+        self.assertIsNone(action)
+
+    def test_implicit_questions_never_select_tests_or_unsupported_paths(self):
+        from investigation_loop import _implicit_implementation_action
+        result=_implicit_implementation_action(
+            object(), "How are protected literals located in source text?",
+            [{"path":"tests/test_literals.py"},{"path":"../escape.py"}])
+        self.assertIsNone(result)
+
+
 if __name__ == "__main__":
     unittest.main()
