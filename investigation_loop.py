@@ -285,6 +285,12 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
     """
     # Extended investigations are opt-in; default 4-step baseline is unchanged.
     max_steps=max(1,min(12,int(max_steps)))
+    import os
+    version_guard_snapshot=None
+    version_history_db=os.environ.get('LOCAL_CODE_AGENT_VERSION_DB') or None
+    if os.environ.get('LOCAL_CODE_AGENT_VERSION_GUARD','0')=='1':
+        from source_versions import SourceVersionStore
+        version_guard_snapshot=SourceVersionStore(repo,version_history_db).capture()
     # Free deterministic file discovery precedes the bounded AI tool loop.
     # Candidates are navigation hints, NOT file:line citations.
     file_discovery={'candidates':[]}
@@ -369,6 +375,21 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
             'tool':'search_file','path':secondary_candidate['path'],
             'query':str(secondary_candidate.get('planner_query') or question)[:700]})
     actions=candidate_probes+actions
+    tree_navigation=None
+    if os.environ.get('LOCAL_CODE_AGENT_TREE_RETRIEVAL','0')=='1':
+        from knowledge_investigation import knowledge_navigation
+        try:
+            tree_navigation=knowledge_navigation(
+                repo,question,version_db=version_history_db,
+                snapshot_id=version_guard_snapshot,max_hits=6)
+            # Navigation hits are hints. Only allowlisted read_source tool
+            # output from the currently checked-out source grants citations.
+            actions=tree_navigation['source_read_actions'][:2]+actions
+            file_discovery['knowledge_tree_node_count']=len(tree_navigation['nodes'])
+            file_discovery['knowledge_tree_citations_allowed']=False
+        except (ValueError,KeyError,OSError,RuntimeError):
+            tree_navigation={'nodes':[],'source_read_actions':[],
+                             'fallback_required':True,'citations':[]}
     candidate_probe_paths=[x['path'] for x in candidate_probes]
     def action_key(action):
         return (action['tool'],action.get('query',''),action.get('direction','out'),
@@ -533,10 +554,18 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
             break
 
     citations=list(dict.fromkeys(citations))[:50]
+    version_guard=None
+    if version_guard_snapshot is not None:
+        from version_citation_guard import audit_version_refs
+        version_guard=audit_version_refs(
+            repo,version_guard_snapshot,citations,version_db=version_history_db)
+        citations=version_guard['valid_source_refs']
     # Never allow fabricated citations from a model to be treated as checked.
     has_source=bool(citations)
     result={'question':question,'planning_method':planner,'planning_error':planning_error,
             'file_discovery':file_discovery,
+            'knowledge_tree_navigation':tree_navigation,
+            'source_version_guard':version_guard,
             'candidate_probe_paths':candidate_probe_paths,
             'inspected_candidate_paths':sorted(inspected_paths),
             'plan':plan,'investigation_mode':'iterative-qwen-tools','steps':history,
