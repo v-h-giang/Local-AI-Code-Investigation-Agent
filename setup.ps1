@@ -161,7 +161,7 @@ function Configure-OllamaEnvironment {
     Set-DefaultEnv -Name 'OLLAMA_MAX_LOADED_MODELS' -Value '1'
     $scope = if ($ProcessOnly) { 'Process only' } else { 'User + current Process' }
     Write-Host "[Setup] Ollama mode: $selected; scope: $scope"
-    Write-Warning 'GPU detection is heuristic. Stop Ollama via system tray, restart it from Start menu, then run: ollama run qwen3:8b "hello"; ollama ps'
+    Write-Warning 'GPU detection is heuristic. Stop Ollama via system tray, restart it from Start menu, then run: ollama run nemotron-3.5-bolt:e4b "hello"; ollama ps'
     if ($ProcessOnly) {
         Write-Warning 'ProcessOnly settings are not inherited by an already-running Ollama desktop server. For persistent Windows GUI settings, run setup without -ProcessOnly.'
     }
@@ -290,13 +290,15 @@ try {
         }
     }
 
+    # Never download a retired heavyweight reasoning model. Prefer Nemotron.
+    $reasoningModel = 'nemotron-3.5-bolt:e4b'
     $ollamaCommand = Get-Command ollama -ErrorAction SilentlyContinue
     if ($PullModel) {
         if (-not $ollamaCommand) {
             throw 'Ollama is not installed or not on PATH. Install Ollama for Windows first.'
         }
-        Write-Host '[Setup] Downloading qwen3:8b (explicitly requested) ...'
-        & ollama pull qwen3:8b
+        Write-Host "[Setup] Downloading $reasoningModel (explicitly requested) ..."
+        & ollama pull $reasoningModel
         if ($LASTEXITCODE -ne 0) {
             throw 'Ollama model download failed. Check the Ollama service and network.'
         }
@@ -313,7 +315,7 @@ try {
         }
     }
     elseif (-not $ollamaCommand) {
-        Write-Warning 'Ollama was not found. Static analysis works without it; AI workflows need a running Ollama service and qwen3:8b.'
+        Write-Warning 'Ollama was not found. Static analysis works without it; AI workflows need a running Ollama service and nemotron-3.5-bolt:e4b.'
     }
     else {
         Write-Host '[Setup] Ollama command found. Model download skipped; use -PullModel if needed.'
