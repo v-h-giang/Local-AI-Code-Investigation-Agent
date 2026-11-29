@@ -142,8 +142,20 @@ def main(argv=None):
         # it before reuse by architecture cache or hierarchical synthesis.
         report_session = ReportSession(a.out,a.report_format)
         report_session.restore()
-    print_ram_status(model=a.model)
-    ram_monitor = RamMonitor(model=a.model).start()
+    # Static-only commands must not recommend changing a reasoning model that
+    # they will never load. The RAM table remains visible for diagnostics.
+    uses_reasoning = (
+        a.command in ('ask', 'chat', 'design', 'synthesize')
+        or (a.command == 'doctor' and a.probe)
+        or (a.command == 'overview' and a.ai)
+        or (a.command == 'investigate' and not a.non_ai)
+        or (a.command == 'architecture' and (
+            a.ai_summary or a.auto_investigate_top > 0
+            or a.ai_suggestions or a.synthesize))
+    )
+    ram_model = a.model if uses_reasoning else None
+    print_ram_status(model=ram_model, host=a.host)
+    ram_monitor = RamMonitor(model=ram_model).start()
     try:
         if a.command=='knowledge':
             from knowledge_base import build_knowledge, query_knowledge, related_concepts, knowledge_status
