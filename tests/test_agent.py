@@ -225,9 +225,9 @@ class StagedDesignTests(unittest.TestCase):
             export_overview(repo,out,llm=llm,verbose=False)
             self.assertGreater(llm.calls,previous)
 
-    def test_cli_design_defaults_to_8b_2048(self):
+    def test_cli_design_defaults_to_nemotron_2048(self):
         import subprocess
         output=subprocess.run([sys.executable,str(SAMPLE.parent/'agent.py'),'--help'],capture_output=True,text=True)
         self.assertEqual(output.returncode,0)
         self.assertIn('default 2048', output.stdout)
-        self.assertIn('qwen3:8b',output.stdout)
+        self.assertIn('nemotron-3.5-bolt:e4b',output.stdout)
