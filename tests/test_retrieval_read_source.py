@@ -339,6 +339,31 @@ class SourceRetrievalTests(unittest.TestCase):
         hits=search_file_locations(self.repo,'private.py','password',limit=8)
         self.assertFalse(any('should_not_appear_here_713' in x['excerpt'] for x in hits))
 
+    def test_incomplete_answer_continues_once_without_new_source(self):
+        from investigation_loop import _answer_likely_truncated
+        self.assertTrue(_answer_likely_truncated('Source code indicates,'))
+        self.assertFalse(_answer_likely_truncated('Source code indicates a return.'))
+        class Model:
+            def __init__(self):
+                self.completions=0
+            def call(self,messages,tools=False,num_predict=None,**kwargs):
+                if num_predict==180:
+                    return {'content':'{"action":"finish"}'}
+                if num_predict==340:
+                    return {'content':'Partial explanation,'}
+                if num_predict==220:
+                    self.completions+=1
+                    return {'content':'then returns the computed result.'}
+                raise AssertionError('Unexpected LLM call')
+        model=Model()
+        result=investigate_iteratively(
+            self.repo,'How does aggregate_results combine results?',model,
+            {'intent':'locate','symbols':[],'queries':['aggregate_results']},
+            budget=1400,max_steps=2,review_rounds=0)
+        self.assertEqual(1,model.completions)
+        self.assertEqual('auto_continued',result['answer_completion_status'])
+        self.assertIn('then returns',result['answer'])
+
     def test_source_is_read_without_execution(self):
         (self.root / 'never.py').write_text(
             'raise RuntimeError("executed")\n', encoding='utf-8')
