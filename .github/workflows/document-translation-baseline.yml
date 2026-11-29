@@ -1,0 +1,43 @@
+name: Document translation baseline A-B (offline)
+on:
+  push:
+    branches: [feature/repository-knowledge-versioning]
+    paths:
+      - "benchmark/document_translation_baseline.py"
+      - "benchmark/datasets/document_translation_baseline.json"
+      - "tests/test_document_translation_baseline.py"
+      - ".github/workflows/document-translation-baseline.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source-retrieval-baseline:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        source_commit:
+          - "1fbad0d22d4540a30969e1594c2435242a55d4d6"
+          - "fd69c593f0e3c626917e85119379c9cb9ec53b68"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Checkout pinned real translation repository
+        uses: actions/checkout@v4
+        with:
+          repository: v-h-giang/Local-Document-Translation-Agent
+          ref: ${{ matrix.source_commit }}
+          path: .benchmark_target
+          persist-credentials: false
+      - name: Offline baseline unit tests
+        run: python -m unittest tests.test_document_translation_baseline -v
+      - name: Snapshot baseline with real repository and frozen source anchors
+        run: python benchmark/document_translation_baseline.py --project .benchmark_target --out benchmark_results --budget 2400 --line-limit 20 --candidate-limit 8
+      - name: Persist machine-readable benchmark report
+        uses: actions/upload-artifact@v4
+        with:
+          name: document-baseline-${{ matrix.source_commit }}
+          path: benchmark_results/document_translation_baseline_*.json
+          retention-days: 30
