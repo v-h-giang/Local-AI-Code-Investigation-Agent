@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+import re
 from typing import Any
 
 from codebase import Repo
@@ -54,8 +55,23 @@ class RepositoryKnowledgeTree:
                     path TEXT NOT NULL, start_line INTEGER NOT NULL,
                     end_line INTEGER NOT NULL, index_entry_id TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(claim_id,path,start_line,end_line,index_entry_id));
+                CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_tree_search
+                    USING fts5(node_id UNINDEXED, snapshot_id UNINDEXED, content,
+                               tokenize='unicode61');
             ''')
-            con.commit()
+            # Repair/rebuild missing search rows after schema upgrade. Indexed
+            # summaries are discovery hints, not evidence or citation approval.
+            missing = con.execute("""SELECT n.rowid,n.node_id,n.snapshot_id,
+                COALESCE(n.path,''),n.node_kind,n.summary
+                FROM knowledge_tree_nodes AS n
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM knowledge_tree_search AS f
+                    WHERE f.rowid=n.rowid)""").fetchall()
+            with con:
+                con.executemany("""INSERT INTO knowledge_tree_search
+                    (rowid,node_id,snapshot_id,content) VALUES (?,?,?,?)""",
+                    [(rowid,node_id,str(snapshot),path+' '+kind+' '+summary)
+                      for rowid,node_id,snapshot,path,kind,summary in missing])
 
     def _check_range(self, con, snapshot_id: int, ev: dict[str, Any]) -> tuple:
         path = ev.get('path')
@@ -129,6 +145,13 @@ class RepositoryKnowledgeTree:
                 con.executemany('''INSERT INTO knowledge_evidence
                     (node_id,path,start_line,end_line,index_entry_id)
                     VALUES (?,?,?,?,?)''', [(node_id,*ev) for ev in checked])
+                node_rowid = con.execute(
+                    'SELECT rowid FROM knowledge_tree_nodes WHERE node_id=?',
+                    (node_id,)).fetchone()[0]
+                con.execute("""INSERT INTO knowledge_tree_search
+                    (rowid,node_id,snapshot_id,content) VALUES (?,?,?,?)""",
+                    (node_rowid,node_id,str(snapshot_id),
+                     (path or '')+' '+node_kind+' '+summary))
 
     def add_claim(self, *, claim_id: str, node_id: str, claim_text: str,
                   verification_status: str = 'pending',
@@ -155,6 +178,34 @@ class RepositoryKnowledgeTree:
                 con.executemany('''INSERT INTO claim_evidence
                     (claim_id,path,start_line,end_line,index_entry_id)
                     VALUES (?,?,?,?,?)''', [(claim_id,*ev) for ev in checked])
+
+    def search_nodes(self, snapshot_id: int, query: str,
+                     limit: int = 12) -> list[dict]:
+        """Find source-version-specific knowledge nodes; results are NOT proof.
+
+        FTS5 query terms are quoted individually to avoid interpreting user
+        text as FTS syntax. The current snapshot filter is mandatory.
+        """
+        if type(snapshot_id) is not int or snapshot_id < 1:
+            raise ValueError('A valid source snapshot ID is required')
+        if not isinstance(query,str):
+            raise ValueError('Search query must be text')
+        tokens = re.findall(r'[^\\W_]+',query.casefold(),flags=re.UNICODE)[:12]
+        if not tokens:
+            return []
+        expression = ' OR '.join('"' + t.replace('"','""') + '"' for t in tokens)
+        limit = max(1,min(100,int(limit)))
+        with closing(sqlite3.connect(self.path)) as con:
+            con.row_factory = sqlite3.Row
+            return [dict(row) for row in con.execute("""SELECT
+                n.node_id,n.snapshot_id,n.parent_id,n.node_kind,n.trust_tier,
+                n.status,n.summary,n.path,n.start_line,n.end_line
+                FROM knowledge_tree_search
+                JOIN knowledge_tree_nodes AS n
+                  ON n.rowid=knowledge_tree_search.rowid
+                WHERE knowledge_tree_search MATCH ? AND n.snapshot_id=?
+                ORDER BY bm25(knowledge_tree_search),n.node_id LIMIT ?""",
+                (expression,snapshot_id,limit))]
 
     def children(self, node_id: str) -> list[dict]:
         with closing(sqlite3.connect(self.path)) as con:
