@@ -9,6 +9,8 @@ import argparse
 import json
 from pathlib import Path
 
+from agent_core import DEFAULT_OLLAMA_MODEL
+from system_memory import RamMonitor, print_ram_status
 from codebase import Repo
 from hierarchical_knowledge import build_snapshot_tree
 from historical_feedback import HistoricalFeedback
@@ -33,7 +35,7 @@ def main(argv=None):
     build.add_argument("--max-lines",type=int,default=96)
     build.add_argument("--summary-chars",type=int,default=3000)
     build.add_argument("--max-nodes",type=int,default=100000)
-    build.add_argument("--llm-model",default=None)
+    build.add_argument("--llm-model",nargs="?",const=DEFAULT_OLLAMA_MODEL,default=None)
     build.add_argument("--host",default="http://127.0.0.1:11434")
     build.add_argument("--num-ctx",type=int,default=2048)
     build.add_argument("--num-predict",type=int,default=256)
@@ -54,14 +56,14 @@ def main(argv=None):
     refresh.add_argument("--new",type=int,required=True)
     refresh.add_argument("--revision",default=None)
     refresh.add_argument("--max-lines",type=int,default=24)
-    refresh.add_argument("--llm-model",default=None)
+    refresh.add_argument("--llm-model",nargs="?",const=DEFAULT_OLLAMA_MODEL,default=None)
     refresh.add_argument("--num-ctx",type=int,default=2048)
     refresh.add_argument("--num-predict",type=int,default=180)
     refresh.add_argument("--max-llm-calls",type=int,default=0)
     review=sub.add_parser("citation-review")
     review.add_argument("--snapshot-id",type=int,required=True)
     review.add_argument("--answer-file",type=Path,required=True)
-    review.add_argument("--llm-model",default=None)
+    review.add_argument("--llm-model",nargs="?",const=DEFAULT_OLLAMA_MODEL,default=None)
     review.add_argument("--num-ctx",type=int,default=2048)
     review.add_argument("--max-claims",type=int,default=8)
     decide=sub.add_parser("decision")
@@ -86,10 +88,13 @@ def main(argv=None):
             llm=Ollama(a.host,a.llm_model,num_ctx=a.num_ctx)
             budget=ModelContextBudget(num_ctx=a.num_ctx,num_predict=a.num_predict,
                                       safety_tokens=160)
-        result=build_snapshot_tree(repo,a.snapshot_id,version_db=a.history_db,
-               revision=a.revision,max_lines=a.max_lines,max_nodes=a.max_nodes,
-               summary_chars=a.summary_chars,llm=llm,context_budget=budget,
-               max_llm_calls=a.max_llm_calls,paths=a.paths)
+        if llm:
+            print_ram_status(model=llm.model)
+        with RamMonitor(model=llm.model if llm else None):
+            result=build_snapshot_tree(repo,a.snapshot_id,version_db=a.history_db,
+                   revision=a.revision,max_lines=a.max_lines,max_nodes=a.max_nodes,
+                   summary_chars=a.summary_chars,llm=llm,context_budget=budget,
+                   max_llm_calls=a.max_llm_calls,paths=a.paths)
     elif a.command=="tree-search":
         result=knowledge_navigation(repo,a.query,snapshot_id=a.snapshot_id,
                                     version_db=a.history_db)
@@ -114,10 +119,13 @@ def main(argv=None):
             llm=Ollama(model=a.llm_model,num_ctx=a.num_ctx)
             budget=ModelContextBudget(num_ctx=a.num_ctx,num_predict=a.num_predict,
                                       safety_tokens=160)
-        result=refresh_changed_knowledge(
-            repo,a.old,a.new,version_db=a.history_db,
-            revision=a.revision,max_lines=a.max_lines,
-            llm=llm,context_budget=budget,max_llm_calls=a.max_llm_calls)
+        if llm:
+            print_ram_status(model=llm.model)
+        with RamMonitor(model=llm.model if llm else None):
+            result=refresh_changed_knowledge(
+                repo,a.old,a.new,version_db=a.history_db,
+                revision=a.revision,max_lines=a.max_lines,
+                llm=llm,context_budget=budget,max_llm_calls=a.max_llm_calls)
     elif a.command=="citation-review":
         from semantic_citation_review import review_claims
         source=a.answer_file.read_text(encoding="utf-8")
@@ -125,9 +133,12 @@ def main(argv=None):
         if a.llm_model:
             from agent_core import Ollama
             llm=Ollama(model=a.llm_model,num_ctx=a.num_ctx)
-        result=review_claims(
-            repo,a.snapshot_id,version_db=a.history_db,
-            answer=source,llm=llm,num_ctx=a.num_ctx,max_claims=a.max_claims)
+        if llm:
+            print_ram_status(model=llm.model)
+        with RamMonitor(model=llm.model if llm else None):
+            result=review_claims(
+                repo,a.snapshot_id,version_db=a.history_db,
+                answer=source,llm=llm,num_ctx=a.num_ctx,max_claims=a.max_claims)
     elif a.command=="decision":
         tool=HistoricalFeedback(repo,a.history_db)
         tool.decide(a.conflict_id,a.status,a.reason)
