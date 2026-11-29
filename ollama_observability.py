@@ -14,14 +14,14 @@ import threading
 import time
 from urllib import request, error
 
-from agent_core import Ollama, OllamaError
+from agent_core import DEFAULT_OLLAMA_MODEL, Ollama, OllamaError
 
 _NS_KEYS=("total_duration","load_duration","prompt_eval_duration","eval_duration")
 _TOKEN_KEYS=("prompt_eval_count","prompt_eval_cached_count","eval_count")
 
 
 class MeasuredOllama(Ollama):
-    def __init__(self, host="http://127.0.0.1:11434", model="qwen3:0.6b",
+    def __init__(self, host="http://127.0.0.1:11434", model=DEFAULT_OLLAMA_MODEL,
                  timeout=300, num_ctx=2048, max_calls=24):
         super().__init__(host,model,timeout,num_ctx)
         if not 1 <= max_calls <= 500:
