@@ -50,64 +50,125 @@ class ReasoningModelPolicyTests(unittest.TestCase):
         self.assertEqual(2,run.returncode)
         self.assertIn("retired",run.stderr)
 
-    def test_initial_ram_warning_at_boundary(self):
-        out=io.StringIO()
-        with patch("system_memory.physical_memory_bytes",
-                   return_value=(16*GIB,LOW_RAM_THRESHOLD_BYTES)):
-            with contextlib.redirect_stdout(out):
-                print_ram_status(model=DEFAULT_OLLAMA_MODEL)
-        self.assertIn("[RAM][WARNING]",out.getvalue())
-        self.assertIn("5.00 GiB",out.getvalue())
-        self.assertIn("qwen3:4b",out.getvalue())
-        self.assertIn("no automatic model switch",out.getvalue())
-        out=io.StringIO()
-        with patch("system_memory.physical_memory_bytes",
-                   return_value=(16*GIB,6*GIB)):
-            with contextlib.redirect_stdout(out):
-                print_ram_status(model=DEFAULT_OLLAMA_MODEL)
-        self.assertNotIn("[RAM][WARNING]",out.getvalue())
 
-    def test_periodic_monitor_warns_on_low_threshold_and_throttles(self):
+    def test_initial_ram_guidance_depends_on_selected_model_residency(self):
+        selected = DEFAULT_OLLAMA_MODEL
+        for loaded, should_advise in ((False, True), (True, False), (None, False)):
+            with self.subTest(loaded=loaded):
+                out = io.StringIO()
+                with patch("system_memory.physical_memory_bytes",
+                           return_value=(16*GIB, 4*GIB)):
+                    with contextlib.redirect_stdout(out):
+                        print_ram_status(model=selected,
+                                         model_status_reader=lambda model, host: loaded)
+                self.assertEqual(should_advise, "[RAM][ADVISORY]" in out.getvalue())
+                self.assertNotIn("[RAM][CRITICAL]", out.getvalue())
+                if loaded is True:
+                    self.assertIn("already loaded", out.getvalue())
+                if loaded is None:
+                    self.assertIn("cannot be verified", out.getvalue())
+
+        # A free-memory drop after loading does not mean the model should be replaced.
+        out=io.StringIO()
+        with patch("system_memory.physical_memory_bytes",
+                   return_value=(16*GIB, LOW_RAM_THRESHOLD_BYTES)):
+            with contextlib.redirect_stdout(out):
+                print_ram_status(model=selected, model_status_reader=lambda *_: False)
+        self.assertIn("5.00 GiB", out.getvalue())
+        self.assertIn("qwen3:4b", out.getvalue())
+        out=io.StringIO()
+        with patch("system_memory.physical_memory_bytes",
+                   return_value=(16*GIB, 6*GIB)):
+            with contextlib.redirect_stdout(out):
+                print_ram_status(model=selected, model_status_reader=lambda *_: False)
+        self.assertNotIn("[RAM][ADVISORY]",out.getvalue())
+
+    def test_loaded_model_can_still_trigger_genuine_critical_warning(self):
+        out=io.StringIO()
+        with patch("system_memory.physical_memory_bytes",
+                   return_value=(16*GIB, 0.7*GIB)):
+            with contextlib.redirect_stdout(out):
+                print_ram_status(model=DEFAULT_OLLAMA_MODEL,
+                                 model_status_reader=lambda *_: True)
+        self.assertIn("[RAM][CRITICAL]",out.getvalue())
+        self.assertNotIn("[RAM][ADVISORY]",out.getvalue())
+
+    def test_periodic_monitor_does_not_repeat_preload_advisory(self):
         now=[0.]
-        memory=[(16*GIB,6*GIB)]
+        available=[6*GIB]
+        logs=[]
+        monitor=RamMonitor(
+            model=DEFAULT_OLLAMA_MODEL,interval_seconds=0.05,
+            repeat_seconds=300,
+            memory_reader=lambda:(16*GIB,available[0]),
+            output=logs.append,clock=lambda:now[0])
+        monitor.check()
+        available[0]=5*GIB
+        for n in (1,30,300,600,1000):
+            now[0]=n
+            monitor.check()
+        self.assertEqual([],logs)
+
+    def test_periodic_monitor_warns_only_on_critical_pressure(self):
+        now=[0.]
+        memory=[(16*GIB,4*GIB)]
         logs=[]
         monitor=RamMonitor(model=DEFAULT_OLLAMA_MODEL,interval_seconds=0.05,
                            repeat_seconds=300,
                            memory_reader=lambda:memory[0],
                            output=logs.append,clock=lambda:now[0])
-        self.assertEqual(6*GIB,monitor.check())
+        self.assertEqual(4*GIB,monitor.check())
         self.assertEqual([],logs)
-        memory[0]=(16*GIB,5*GIB)
-        self.assertEqual(5*GIB,monitor.check())
+        memory[0]=(16*GIB,0.8*GIB)
+        self.assertEqual(0.8*GIB,monitor.check())
         self.assertEqual(1,len(logs))
-        self.assertIn("qwen3:4b",logs[0])
+        self.assertIn("[RAM][CRITICAL]",logs[0])
+        self.assertNotIn("qwen3:4b",logs[0])
         now[0]=299
         monitor.check()
         self.assertEqual(1,len(logs))
         now[0]=301
         monitor.check()
         self.assertEqual(2,len(logs))
-        memory[0]=(16*GIB,7*GIB)
+        memory[0]=(16*GIB,2*GIB)
         monitor.check()
         self.assertIn("recovered",logs[-1])
-        memory[0]=(16*GIB,4*GIB)
+        memory[0]=(16*GIB,0.7*GIB)
         now[0]=302
         monitor.check()
-        self.assertIn("[RAM][WARNING]",logs[-1])
+        self.assertIn("[RAM][CRITICAL]",logs[-1])
         self.assertEqual(6,monitor.samples)
 
     def test_monitor_threads_stop_on_context_exit(self):
         outputs=[]
         with RamMonitor(model="qwen3:4b",interval_seconds=0.01,
                         repeat_seconds=3,
-                        memory_reader=lambda:(16*GIB,4*GIB),
+                        memory_reader=lambda:(16*GIB,0.8*GIB),
                         output=outputs.append) as monitor:
             time.sleep(0.045)
             self.assertGreaterEqual(monitor.samples,1)
-        thread=monitor._thread
-        self.assertIsNone(thread)
+        self.assertIsNone(monitor._thread)
         self.assertTrue(outputs)
-        self.assertNotIn("switched",str(outputs).lower())
+        self.assertTrue(all("[RAM][CRITICAL]" in line for line in outputs))
+
+    def test_ollama_residency_api_validation(self):
+        import json
+        from system_memory import ollama_model_loaded
+        from unittest.mock import Mock
+        fake=Mock()
+        fake.__enter__=Mock(return_value=fake)
+        fake.__exit__=Mock(return_value=None)
+        fake.read.return_value=json.dumps({
+            'models':[{'name':DEFAULT_OLLAMA_MODEL,'model':DEFAULT_OLLAMA_MODEL}]
+        }).encode()
+        with patch("system_memory.request.urlopen",return_value=fake) as req:
+            self.assertTrue(ollama_model_loaded(DEFAULT_OLLAMA_MODEL))
+            self.assertFalse(ollama_model_loaded("qwen3:4b"))
+            self.assertIsNone(ollama_model_loaded(
+                DEFAULT_OLLAMA_MODEL,host="http://example.com:11434"))
+            self.assertEqual(2,req.call_count)
+        with patch("system_memory.request.urlopen",side_effect=OSError("offline")):
+            self.assertIsNone(ollama_model_loaded(DEFAULT_OLLAMA_MODEL))
 
     def test_unavailable_system_ram_does_not_interrupt(self):
         monitor=RamMonitor(memory_reader=lambda:None)
