@@ -33,6 +33,7 @@ from source_versions import SourceVersionStore
 from benchmark.document_translation_baseline import DEFAULT_CASES, _read_cases, _gold_spans
 
 PINNED_B="fd69c593f0e3c626917e85119379c9cb9ec53b68"
+DEFAULT_SEMANTIC_CASES=ROOT/"benchmark"/"datasets"/"document_translation_semantic_claims.json"
 
 
 def _head(path: Path) -> str:
@@ -92,11 +93,13 @@ def _declaration_claims(repo, spans, *, limit=2):
 
 def run_benchmark(project: Path, history_db: Path, output: Path,
                   *, model_name="qwen3:0.6b", host="http://127.0.0.1:11434",
-                  num_ctx=2048,max_calls=24, summary_calls=6,refresh_calls=4,
+                  num_ctx=2048,max_calls=36, summary_calls=6,refresh_calls=4,
                   questions_limit=2, max_steps=2, summary_path="excel_optimized.py",
                   expected_commit=PINNED_B, revision=None,
-                  ollama=None, cases_path: Path = DEFAULT_CASES) -> dict:
-    if not 1<=questions_limit<=8 or not 1<=max_steps<=5:
+                  ollama=None, cases_path: Path = DEFAULT_CASES,
+                  semantic_cases_path: Path = DEFAULT_SEMANTIC_CASES,
+                  semantic_cases_limit: int = 8) -> dict:
+    if not 1<=questions_limit<=8 or not 1<=max_steps<=5 or not 0<=semantic_cases_limit<=16:
         raise ValueError("Invalid question/tool limits")
     if not 1<=summary_calls<=20 or not 0<=refresh_calls<=20:
         raise ValueError("Invalid summary call limit")
@@ -198,9 +201,24 @@ def run_benchmark(project: Path, history_db: Path, output: Path,
                                              diagram=False,update_drawio=False)
                 one["investigation_report"]=artifact.get("markdown")
                 report["phases"]["investigations"].append(one)
-            controls=_declaration_claims(repo,
-                                         [span for case in cases
-                                          for span in gold[case["id"]]],limit=2)
+            # On the pinned real checkout use source-reviewed behavior
+            # controls, not mere function-name checks. On synthetic test
+            # fixtures retain declaration-based smoke controls.
+            if cases_path.resolve()==DEFAULT_CASES.resolve() and semantic_cases_limit:
+                controls_data=json.loads(semantic_cases_path.read_text(encoding="utf-8"))
+                if (controls_data.get("schema_version")!=1 or
+                    controls_data.get("repository")!=dataset["repository"] or
+                    controls_data.get("source_commit")!=head):
+                    raise ValueError("Semantic controls must match the pinned real source")
+                controls=[{"gold_label":item["expected"],
+                           "statement":item["statement"],"refs":item["refs"]}
+                          for item in controls_data["cases"][:semantic_cases_limit]]
+            elif semantic_cases_limit:
+                controls=_declaration_claims(repo,
+                                             [span for case in cases
+                                              for span in gold[case["id"]]],limit=2)
+            else:
+                controls=[]
             report["phases"]["semantic_controls"]=_phase(model,lambda:
                 review_claims(
                     repo,current,
@@ -261,7 +279,7 @@ def main(argv=None):
     p.add_argument("--model",default="qwen3:0.6b")
     p.add_argument("--host",default="http://127.0.0.1:11434")
     p.add_argument("--num-ctx",type=int,default=2048)
-    p.add_argument("--max-calls",type=int,default=24)
+    p.add_argument("--max-calls",type=int,default=36)
     p.add_argument("--summary-calls",type=int,default=6)
     p.add_argument("--refresh-calls",type=int,default=4)
     p.add_argument("--questions-limit",type=int,default=2)
@@ -270,6 +288,8 @@ def main(argv=None):
     p.add_argument("--expected-commit",default=PINNED_B)
     p.add_argument("--revision",default=None)
     p.add_argument("--cases",type=Path,default=DEFAULT_CASES)
+    p.add_argument("--semantic-cases",type=Path,default=DEFAULT_SEMANTIC_CASES)
+    p.add_argument("--semantic-cases-limit",type=int,default=8)
     args=p.parse_args(argv)
     run_benchmark(args.project,args.history_db,args.out,
                   model_name=args.model,host=args.host,num_ctx=args.num_ctx,
@@ -278,7 +298,9 @@ def main(argv=None):
                   questions_limit=args.questions_limit,max_steps=args.max_steps,
                   summary_path=args.summary_path,
                   expected_commit=args.expected_commit,revision=args.revision,
-                  cases_path=args.cases)
+                  cases_path=args.cases,
+                  semantic_cases_path=args.semantic_cases,
+                  semantic_cases_limit=args.semantic_cases_limit)
     return 0
 
 
