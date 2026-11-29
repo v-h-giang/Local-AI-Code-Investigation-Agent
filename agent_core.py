@@ -26,7 +26,20 @@ TOOL_SCHEMAS = [
 class OllamaError(RuntimeError):
     pass
 
-DEFAULT_OLLAMA_MODEL = 'qwen3:8b'
+# The repository's preferred local reasoning model (not its embedding model).
+DEFAULT_OLLAMA_MODEL = 'nemotron-3.5-bolt:e4b'
+DISALLOWED_REASONING_MODELS = frozenset({'qwen3:8b'})
+
+
+def validate_reasoning_model(model: str) -> str:
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError('Reasoning model must be a nonempty Ollama tag')
+    normalized = model.strip().lower()
+    if normalized in DISALLOWED_REASONING_MODELS:
+        raise ValueError(
+            'qwen3:8b is retired for this application. '
+            'Choose Nemotron (default) or a lighter model such as qwen3:4b.')
+    return model.strip()
 
 
 class Ollama:
@@ -35,7 +48,7 @@ class Ollama:
         if url.scheme != 'http' or url.hostname not in ('localhost', '127.0.0.1', '::1') or url.username or url.password or url.path not in ('', '/'):
             raise ValueError('For local-only operation, Ollama host must be loopback HTTP, e.g. http://127.0.0.1:11434')
         self.host = host.rstrip('/')
-        self.model = model
+        self.model = validate_reasoning_model(model)
         self.timeout = timeout
         if num_ctx < 512:
             raise ValueError("--num-ctx must be >= 512")
