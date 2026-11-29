@@ -148,9 +148,10 @@ kết quả GitHub Actions không thay thế cho phép đo Ollama thật.
     ollama list
     curl -fsS http://127.0.0.1:11434/api/tags
 
-    # Ưu tiên model của app (qwen3:8b) nếu Debian đã cài.
-    # Nếu không, script dùng model sinh văn bản duy nhất đang có.
-    # Có nhiều model thì xem 'ollama list' rồi tự chọn MODEL.
+    # Ưu tiên Nemotron thực sự dùng trong benchmark gần đây nếu đã cài.
+    # Nếu Nemotron không có trên Debian, dùng fallback qwen3:8b nếu đã cài.
+    # Nếu không có hai model trên, chỉ tự chọn khi có đúng một model sinh văn bản.
+    # Có nhiều lựa chọn thì xem 'ollama list' rồi tự chọn MODEL.
     # Bỏ cấu hình qwen3:0.6b từ lệnh hướng dẫn cũ:
     unset MODEL
     ollama list
