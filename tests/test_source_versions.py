@@ -58,7 +58,7 @@ class SourceVersionTests(unittest.TestCase):
         other.mkdir()
         with self.assertRaises(ValueError):
             SourceVersionStore(Repo(other), self.store.db_path)
-        with closing(sqlite3.connect(self.store.db_path)) as conn:
+        with closing(sqlite3.connect(self.store.db_path)) as conn, conn:
             conn.execute('UPDATE source_blobs SET data=?', (b'bad',))
         with self.assertRaises(ValueError):
             self.store.read_raw(sid, 'sample.f90')
