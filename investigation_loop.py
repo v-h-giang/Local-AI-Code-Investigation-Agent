@@ -170,6 +170,8 @@ def _implicit_implementation_action(repo, question, candidates):
         path=row.get('path') if isinstance(row,dict) else None
         if (isinstance(path,str) and path.endswith(('.py','.pyi','.f90','.f95',
                                                     '.cs','.java','.go','.rs'))
+                and _validate_action({'tool':'read_source','path':path,
+                                      'start_line':1,'end_line':1}) is not None
                 and not path.split('/')[-1].startswith('test_')
                 and '/tests/' not in '/'+path
                 and path not in paths):
