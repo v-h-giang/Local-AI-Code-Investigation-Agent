@@ -95,7 +95,7 @@ def run_benchmark(project: Path, history_db: Path, output: Path,
                   num_ctx=2048,max_calls=24, summary_calls=6,refresh_calls=4,
                   questions_limit=2, max_steps=2, summary_path="excel_optimized.py",
                   expected_commit=PINNED_B, revision=None,
-                  ollama=None) -> dict:
+                  ollama=None, cases_path: Path = DEFAULT_CASES) -> dict:
     if not 1<=questions_limit<=8 or not 1<=max_steps<=5:
         raise ValueError("Invalid question/tool limits")
     if not 1<=summary_calls<=20 or not 0<=refresh_calls<=20:
@@ -159,7 +159,7 @@ def run_benchmark(project: Path, history_db: Path, output: Path,
             repo.intelligence_db=output/"middle-files"/"code_intelligence.sqlite"
             report["phases"]["index"]=_phase(model,lambda:
                 build_intelligence(repo,output,verbose=False))
-            dataset=_read_cases(DEFAULT_CASES)
+            dataset=_read_cases(cases_path)
             cases=dataset["cases"][:questions_limit]
             gold=_gold_spans(repo,cases)
             report["phases"]["investigations"]=[]
@@ -250,6 +250,7 @@ def main(argv=None):
     p.add_argument("--summary-path",default="excel_optimized.py")
     p.add_argument("--expected-commit",default=PINNED_B)
     p.add_argument("--revision",default=None)
+    p.add_argument("--cases",type=Path,default=DEFAULT_CASES)
     args=p.parse_args(argv)
     run_benchmark(args.project,args.history_db,args.out,
                   model_name=args.model,host=args.host,num_ctx=args.num_ctx,
@@ -257,7 +258,8 @@ def main(argv=None):
                   refresh_calls=args.refresh_calls,
                   questions_limit=args.questions_limit,max_steps=args.max_steps,
                   summary_path=args.summary_path,
-                  expected_commit=args.expected_commit,revision=args.revision)
+                  expected_commit=args.expected_commit,revision=args.revision,
+                  cases_path=args.cases)
     return 0
 
 
