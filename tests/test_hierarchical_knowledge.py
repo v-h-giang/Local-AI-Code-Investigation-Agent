@@ -152,6 +152,28 @@ class HierarchyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"overhead"):
             budget.fit("code",instruction="x"*400)
 
+    def test_incremental_selected_paths_do_not_masquerade_as_full_tree(self):
+        (self.root/"other.f90").write_text(
+            "module other\nend module other\n",encoding="utf-8")
+        new=self.store.capture()
+        chosen=build_snapshot_tree(
+            self.repo,new,version_db=self.db,revision="selected-file-r1",
+            max_lines=8,paths=["logic.f90"])
+        self.assertEqual("partial-selected-files",chosen["source_coverage"])
+        self.assertEqual(1,chosen["source_files"])
+        self.assertEqual(2,chosen["total_snapshot_files"])
+        with self.assertRaisesRegex(ValueError,"Same revision"):
+            build_snapshot_tree(self.repo,new,version_db=self.db,
+                                revision="selected-file-r1",max_lines=8,
+                                paths=["other.f90"])
+        with self.assertRaisesRegex(ValueError,"Same revision"):
+            build_snapshot_tree(self.repo,new,version_db=self.db,
+                                revision="selected-file-r1",max_lines=16,
+                                paths=["logic.f90"])
+        self.assertEqual(0,build_snapshot_tree(
+            self.repo,new,version_db=self.db,revision="selected-file-r1",
+            max_lines=8,paths=["logic.f90"])["nodes_created"])
+
     def test_tight_node_limit_rejects_before_writes(self):
         with self.assertRaisesRegex(ValueError,"max_nodes"):
             build_snapshot_tree(self.repo,self.version,version_db=self.db,
