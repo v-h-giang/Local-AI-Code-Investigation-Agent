@@ -147,6 +147,73 @@ def _named_implementation_action(repo, question):
         return None
 
 
+
+def _implicit_implementation_action(repo, question, candidates):
+    """Resolve a *unique* symbol in discovered implementation files.
+
+    This is a navigation-only hint for questions without an exact function
+    name (e.g. asking how protected values are located). Require corroborating
+    words in BOTH the question and indexed symbol; never use benchmark labels.
+    The selected definition is verified against actual source before reading.
+    """
+    if not re.match(r'^\\s*how\\b', question, re.I):
+        return None
+    words=set(re.findall(r'[a-z][a-z0-9]*',question.lower()))
+    words -= {'how','are','does','do','the','in','on','from','with','and',
+              'source','text','code','file','function','method','implementation'}
+    # Generic intent vocabulary is only a navigation synonym, not evidence.
+    if words & {'locate','located','locating','find','found','identify','identified',
+                'detect','detected'}:
+        words.update(('span','spans','match','matches'))
+    paths=[]
+    for row in candidates[:8]:
+        path=row.get('path') if isinstance(row,dict) else None
+        if (isinstance(path,str) and path.endswith(('.py','.pyi','.f90','.f95',
+                                                    '.cs','.java','.go','.rs'))
+                and not path.split('/')[-1].startswith('test_')
+                and '/tests/' not in '/'+path
+                and path not in paths):
+            paths.append(path)
+    if not paths or not words:
+        return None
+    try:
+        from contextlib import closing
+        from code_intelligence import _connect
+        placeholders=','.join('?' for _ in paths)
+        with closing(_connect(repo)) as conn:
+            definitions=conn.execute(
+                'SELECT path,line,name,kind FROM symbols WHERE path IN ('+
+                placeholders+') AND kind IN ("function","method","subroutine","procedure") '
+                'LIMIT 150',paths).fetchall()
+        ranked=[]
+        for row in definitions:
+            name=row['name']
+            tokens=set(re.findall(r'[a-z]+|[0-9]+',re.sub(
+                r'([a-z])([A-Z])',r'\\1_\\2',name).lower()))
+            hits=words & tokens
+            # A single generic word does not establish an implementation.
+            if len(hits)<2:
+                continue
+            action=_validate_action({'tool':'read_source','path':row['path'],
+                                     'start_line':row['line'],'end_line':row['line']+99})
+            if action is None:
+                continue
+            definition=repo.read_file(row['path'],row['line'],row['line'])
+            if not re.search(r'\\b'+re.escape(name)+r'\\s*\\(',definition):
+                continue
+            ranked.append((len(hits),action))
+        if not ranked:
+            return None
+        ranked.sort(key=lambda x:-x[0])
+        # When the question matches several functions equally well, let the
+        # normal discovery and planning loop decide instead of guessing.
+        if len(ranked)>1 and ranked[0][0]==ranked[1][0]:
+            return None
+        return ranked[0][1]
+    except (OSError,ValueError,KeyError,TypeError,RuntimeError):
+        return None
+
+
 def _implementation_source_window(value, question, max_chars):
     """Extract exact, complete source lines from one bounded implementation.
 
@@ -503,6 +570,8 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
     # A verified, unambiguous symbol definition deserves a real source read
     # before FTS suggestions consume the bounded tool-step budget.
     direct_implementation=_named_implementation_action(repo,question)
+    if direct_implementation is None:
+        direct_implementation=_implicit_implementation_action(repo,question,candidates)
     actions=([direct_implementation] if direct_implementation else [])+candidate_probes+actions
     tree_navigation=None
     if os.environ.get('LOCAL_CODE_AGENT_TREE_RETRIEVAL','0')=='1':
