@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import hashlib
+import json
 from pathlib import Path
 import sqlite3
 
@@ -118,13 +119,34 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
     expected=(1+len(modules)+sum(bool(x) for x in partitioned.values())
               +sum(len(x) for x in partitioned.values())
               +sum(len(x) for x in grouped.values()))
+    manifest_configuration={
+        "source_files":files,"max_lines":max_lines,"summary_chars":summary_chars,
+        "llm_enabled":llm is not None,"max_llm_calls":max_llm_calls,
+        "model":str(getattr(llm,"model",type(llm).__name__)) if llm is not None else None,
+        "num_ctx":context_budget.num_ctx if context_budget else None,
+        "num_predict":context_budget.num_predict if context_budget else None,
+    }
+    signature=hashlib.sha256(json.dumps(
+        manifest_configuration,sort_keys=True,ensure_ascii=False
+        ).encode("utf-8")).hexdigest()
     with closing(sqlite3.connect(store.db_path)) as existing_db:
+        existing_db.execute("""CREATE TABLE IF NOT EXISTS knowledge_tree_revisions (
+            snapshot_id INTEGER NOT NULL REFERENCES source_snapshots(id),
+            revision_key TEXT NOT NULL, signature TEXT NOT NULL,
+            expected_nodes INTEGER NOT NULL, complete INTEGER NOT NULL,
+            PRIMARY KEY(snapshot_id,revision_key))""")
+        existing_db.commit()
+        manifest=existing_db.execute("""SELECT signature,expected_nodes,complete
+            FROM knowledge_tree_revisions WHERE snapshot_id=? AND revision_key=?""",
+            (snapshot_id,revision_key)).fetchone()
         existing_nodes=existing_db.execute(
             "SELECT count(*) FROM knowledge_tree_nodes WHERE node_id LIKE ?",
             (prefix+"%",)).fetchone()[0]
+    if manifest and (manifest[0]!=signature or manifest[1]!=expected):
+        raise ValueError("Same revision cannot change scope, model or configuration")
     if existing_nodes:
-        if existing_nodes!=expected:
-            raise ValueError("A partial tree revision exists; choose a new revision or repair it")
+        if (existing_nodes!=expected or not manifest or manifest[2]!=1):
+            raise ValueError("A partial or uncommitted tree revision exists; use a new revision")
         return {"snapshot_id":snapshot_id,"revision":revision,
                 "source_files":len(files),"source_segments":sum(len(x) for x in partitioned.values()),
                 "nodes_total":expected,"source_coverage":"partial-selected-files" if partial else "full-within-snapshot",
@@ -273,6 +295,12 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                 continue
             tree.add_node(**spec,max_summary_chars=summary_chars)
             counter["nodes_created"]+=1
+    with closing(sqlite3.connect(store.db_path)) as revision_db:
+        with revision_db:
+            revision_db.execute("""INSERT INTO knowledge_tree_revisions
+                (snapshot_id,revision_key,signature,expected_nodes,complete)
+                VALUES (?,?,?,?,1)""",
+                (snapshot_id,revision_key,signature,len(specs)))
     return {"snapshot_id":snapshot_id,"revision":revision,
             "source_files":len(files),"source_segments":sum(len(x) for x in partitioned.values()),
             "nodes_total":len(specs),"source_coverage":"full-within-snapshot",
