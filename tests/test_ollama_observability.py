@@ -57,6 +57,15 @@ class OllamaObservabilityTests(unittest.TestCase):
         script=Path(__file__).resolve().parents[1]/"scripts"/"debian_ollama_benchmark.sh"
         subprocess.run(["bash","-n",str(script)],check=True,capture_output=True)
 
+    def test_debian_benchmark_prefers_nemotron_if_installed(self):
+        script=(Path(__file__).resolve().parents[1] /
+                "scripts" / "debian_ollama_benchmark.sh").read_text(encoding="utf-8")
+        self.assertIn('BENCHMARK_PREFERRED_MODEL="nemotron-3.5-bolt:e4b"',script)
+        self.assertLess(
+            script.index('grep -Fx "$BENCHMARK_PREFERRED_MODEL"'),
+            script.index('grep -Fx "$APP_DEFAULT_MODEL"'))
+        self.assertIn('MODEL=$(printenv MODEL || true)',script)
+
     def test_local_loopback_only(self):
         with self.assertRaises(ValueError):
             MeasuredOllama(host="http://192.168.1.2:11434")
