@@ -56,6 +56,14 @@ class HistoricalFeedbackTests(unittest.TestCase):
         self.assertGreaterEqual(len(report["rebuild_queue"]),3)
         self.assertIn("Investigation Feedback",h.feedback_markdown(new))
         self.assertEqual("open",report["conflicts"][0]["status"])
+        trace=h.trace(report["conflicts"][0]["conflict_id"])
+        self.assertFalse(trace["semantic_entailment_verified"])
+        self.assertTrue(trace["T3_historical_assertion"])
+        self.assertEqual(self.old,trace["T3_origin_snapshot"])
+        source=trace["trace"][0]["T0_exact_source"]
+        self.assertNotEqual(source["historical_A"]["source_sha256"],
+                            source["current_B"]["source_sha256"])
+        self.assertIn("historical_A",trace["trace"][0]["T1_deterministic_index"])
         self.assertIn("return 'old'",self.store.read_lines(self.old,"workflow.py",2,2))
         self.assertIn("return 'new'",self.store.read_lines(new,"workflow.py",2,2))
         self.assertEqual(0,h.compare(self.old,new)["created"])
