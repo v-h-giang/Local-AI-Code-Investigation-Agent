@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from io import BytesIO
 import inspect
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -52,6 +53,11 @@ class OllamaObservabilityTests(unittest.TestCase):
                          inspect.signature(run_benchmark).parameters["model_name"].default)
 
     def test_debian_script_shell_syntax(self):
+        # Git Bash running under native Windows Python does not accept a
+        # D:\\... filesystem path without conversion to /d/...; validate
+        # the Debian script on the Linux CI job instead.
+        if os.name=="nt":
+            self.skipTest("Debian shell syntax is checked on Unix CI only")
         if not shutil.which("bash"):
             self.skipTest("bash not installed")
         script=Path(__file__).resolve().parents[1]/"scripts"/"debian_ollama_benchmark.sh"
