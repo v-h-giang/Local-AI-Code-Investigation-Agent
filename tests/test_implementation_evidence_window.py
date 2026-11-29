@@ -36,7 +36,7 @@ class ImplementationSourceWindowTests(unittest.TestCase):
         displayed = {
             f"process.py:{match.group(1)}"
             for raw in result["content"].splitlines()
-            if (match := re.match(r"^(\\d+) \\| ", raw))
+            if (match := re.match(r"^(\d+) \| ", raw))
         }
         self.assertEqual(set(result["source_refs"]), displayed)
         self.assertLessEqual(len(__import__("json").dumps(result, ensure_ascii=False)), 600)
