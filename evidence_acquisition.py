@@ -68,14 +68,17 @@ def _compress_window(path, numbered, question, max_chars):
 
 
 def acquire_evidence(repo, candidates, question, max_chars=3600, limit=6, *,
-                     mode='structure_mmr', llm=None):
+                     mode='structure_mmr', llm=None, max_windows_per_file=1):
     """Read actual code at embedding hints, compress across multiple files.
 
     Only indexed candidate windows are eligible. Missing hints are ignored;
     no invented line numbers, file paths or gold labels are consulted.
     """
+    if type(max_windows_per_file) is not int or not 1<=max_windows_per_file<=3:
+        raise ValueError('max_windows_per_file must be 1..3')
     output=[]
-    used=set()
+    counts={}
+    seen=set()
     llm_calls=0
     for candidate in candidates:
         if len(output)>=limit:
@@ -87,7 +90,8 @@ def acquire_evidence(repo, candidates, question, max_chars=3600, limit=6, *,
         end=candidate.get('line_end',candidate.get('end_line'))
         if (not isinstance(path,str) or not isinstance(start,int)
                 or not isinstance(end,int) or start<1 or end<start
-                or path in used):
+                or counts.get(path,0)>=max_windows_per_file
+                or (path,start,end) in seen):
             continue
         # Never read unbounded or model-generated source ranges.
         end=min(end,start+47)
@@ -118,5 +122,6 @@ def acquire_evidence(repo, candidates, question, max_chars=3600, limit=6, *,
             next_output=output+[snippet]
             if len(json.dumps(next_output,ensure_ascii=False))<=max_chars:
                 output=next_output
-                used.add(path)
+                counts[path]=counts.get(path,0)+1
+                seen.add((path,start,end))
     return output
