@@ -98,7 +98,7 @@ class VersionedIntelligenceIntegrationTests(unittest.TestCase):
         self.file.write_text('module changed\nend module changed\n', encoding='utf-8')
         with self.assertRaises(ValueError):
             archive_intelligence(self.repo, index['index'], version_db=self.versions)
-        with closing(sqlite3.connect(self.versions)) as conn:
+        with closing(sqlite3.connect(self.versions)) as conn, conn:
             self.assertEqual(0, conn.execute(
                 'SELECT COUNT(*) FROM archived_intelligence').fetchone()[0])
 
