@@ -53,6 +53,9 @@ def prepare_source_context(repo, out, *, verbose=True):
         db_override=os.environ.get('LOCAL_CODE_AGENT_VERSION_DB') or None
         version_history=archive_intelligence(
             repo,index['index'],version_db=db_override)
+        from versioned_relations import archive_relations
+        version_history['relation_archive']=archive_relations(
+            repo,index['index'],version_history['snapshot_id'],version_db=db_override)
     with closing(sqlite3.connect(index["index"])) as conn:
         profile_rows=technology_overview(conn,limit=500)
         languages=Counter()
