@@ -381,6 +381,25 @@ def symbol_query(repo,name,limit=40):
         return {'definitions':defs,'textual_references':refs,'confidence':'lexical; not guaranteed type-resolved'}
 
 
+def _exact_indexed_line(repo, path, line, cache):
+    """Return an unchanged source line, not highlight-marked FTS output.
+
+    Do not expose raw secrets or cite stale/out-of-bounds indexed lines.
+    """
+    try:
+        if path not in cache:
+            cache[path]=repo._read(repo._safe(path)).splitlines()
+        lines=cache[path]
+        if type(line) is not int or not 1 <= line <= len(lines):
+            return None
+        original=lines[line-1].strip()
+        if not original or len(original)>550 or SENSITIVE.search(original):
+            return None
+        return original
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
 def search_intelligence(repo,query,limit=20):
     tokens=re.findall(r'[A-Za-z0-9_]+',query)[:12]
     if not tokens:return []
@@ -389,7 +408,17 @@ def search_intelligence(repo,query,limit=20):
         rows=conn.execute('SELECT path,line,snippet(search_fts,2,"[","]"," … ",14) AS excerpt,bm25(search_fts) AS rank '
                           'FROM search_fts WHERE search_fts MATCH ? ORDER BY rank LIMIT ?',
                           (expression,min(100,max(1,limit)))).fetchall()
-        return [dict(row) for row in rows]
+        cache={}
+        results=[]
+        for row in rows:
+            item=dict(row)
+            original=_exact_indexed_line(repo,item['path'],item['line'],cache)
+            if original is None:
+                continue
+            item['excerpt']=original
+            item['excerpt_source']='raw_current_source'
+            results.append(item)
+        return results
 
 
 _SEARCH_STOPWORDS = frozenset(
@@ -426,6 +455,7 @@ def search_relevant_sources(repo, query, limit=10):
         expressions.append(' AND '.join('"' + t + '"' for t in terms[:2]))
     expressions.append(' OR '.join('"' + t + '"' for t in terms))
     candidates = {}
+    raw_cache={}
     with closing(_connect(repo)) as conn:
         for phase, expression in enumerate(expressions):
             rows = conn.execute(
@@ -439,13 +469,16 @@ def search_relevant_sources(repo, query, limit=10):
                 key = (path, line)
                 if key in candidates:
                     continue
-                excerpt = row['excerpt']
+                excerpt = _exact_indexed_line(repo,path,line,raw_cache)
+                if excerpt is None:
+                    continue
                 content = (excerpt + ' ' + path).lower()
                 matches = sum(t.lower() in content for t in terms)
                 in_path = sum(t.lower() in path.lower() for t in terms)
                 # Keep phase-0 AND matches and match-diverse file names preferred.
                 score = matches * 12 + in_path * 5 + (8 if phase == 0 else 0)
                 candidates[key] = {'path':path,'line':line,'excerpt':excerpt,
+                                   'excerpt_source':'raw_current_source',
                                    'rank':row['rank'],'match_terms':matches,
                                    '_score':score}
     ordered = sorted(candidates.values(),
@@ -497,7 +530,17 @@ def search_file_locations(repo, path, query, limit=8):
             'WHERE path=? AND search_fts MATCH ? ORDER BY rank LIMIT ?',
             (path, expression, min(30, max(1, int(limit))))
         ).fetchall()
-        return [dict(row) for row in rows]
+        raw_cache={}
+        output=[]
+        for row in rows:
+            item=dict(row)
+            original=_exact_indexed_line(repo,item['path'],item['line'],raw_cache)
+            if original is None:
+                continue
+            item['excerpt']=original
+            item['excerpt_source']='raw_current_source'
+            output.append(item)
+        return output
 
 
 # File discovery is separate from line citations: filenames are navigational
