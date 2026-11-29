@@ -22,13 +22,13 @@ class VersionedIntelligenceTests(unittest.TestCase):
         self.repo = Repo(self.root)
         self.intelligence_db = Path(self.temp.name) / 'intelligence.sqlite'
         self.version_db = Path(self.temp.name) / 'versions.sqlite'
-        with closing(sqlite3.connect(self.intelligence_db)) as conn:
+        with closing(sqlite3.connect(self.intelligence_db)) as conn, conn:
             conn.execute('CREATE TABLE files(path TEXT PRIMARY KEY,signature TEXT)')
             conn.execute('CREATE TABLE symbols(id TEXT PRIMARY KEY,path TEXT,line INTEGER,end_line INTEGER,name TEXT,kind TEXT)')
         self.reindex('module math')
 
     def reindex(self, name):
-        with closing(sqlite3.connect(self.intelligence_db)) as conn:
+        with closing(sqlite3.connect(self.intelligence_db)) as conn, conn:
             stat = self.source.stat()
             conn.execute('DELETE FROM files')
             conn.execute('DELETE FROM symbols')
@@ -59,28 +59,28 @@ class VersionedIntelligenceTests(unittest.TestCase):
         self.source.write_text('module changed\nend module changed\n', encoding='utf-8')
         with self.assertRaises(ValueError):
             self.archive()
-        with closing(sqlite3.connect(self.version_db)) as conn:
+        with closing(sqlite3.connect(self.version_db)) as conn, conn:
             self.assertEqual(0, conn.execute('SELECT COUNT(*) FROM archived_intelligence').fetchone()[0])
 
     def test_bad_range_fails_atomically(self):
-        with closing(sqlite3.connect(self.intelligence_db)) as conn:
+        with closing(sqlite3.connect(self.intelligence_db)) as conn, conn:
             conn.execute('UPDATE symbols SET line=99,end_line=99')
         with self.assertRaises(ValueError):
             self.archive()
-        with closing(sqlite3.connect(self.version_db)) as conn:
+        with closing(sqlite3.connect(self.version_db)) as conn, conn:
             self.assertEqual(0, conn.execute('SELECT COUNT(*) FROM source_index_entries').fetchone()[0])
             self.assertEqual(0, conn.execute('SELECT COUNT(*) FROM archived_intelligence').fetchone()[0])
 
     def test_conflicting_reindex_of_same_snapshot_rejected(self):
         a = self.archive()
-        with closing(sqlite3.connect(self.intelligence_db)) as conn:
+        with closing(sqlite3.connect(self.intelligence_db)) as conn, conn:
             conn.execute('UPDATE symbols SET name=?', ('arbitrary',))
         with self.assertRaises(ValueError):
             self.archive()
         self.assertEqual('module math', indexed_symbols(self.version_db,a['snapshot_id'],'math.f90')[0]['name'])
 
     def test_missing_indexed_file_rejected(self):
-        with closing(sqlite3.connect(self.intelligence_db)) as conn:
+        with closing(sqlite3.connect(self.intelligence_db)) as conn, conn:
             conn.execute('DELETE FROM files')
         with self.assertRaises(ValueError):
             self.archive()
