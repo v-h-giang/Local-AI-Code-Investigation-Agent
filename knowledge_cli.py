@@ -45,6 +45,8 @@ def main(argv=None):
     feedback=sub.add_parser("feedback")
     feedback.add_argument("--snapshot-id",type=int,required=True)
     feedback.add_argument("--markdown",action="store_true")
+    trace=sub.add_parser("trace")
+    trace.add_argument("--conflict-id",required=True)
     decide=sub.add_parser("decision")
     decide.add_argument("--conflict-id",required=True)
     decide.add_argument("--status",required=True,choices=("acknowledged","resolved","dismissed"))
@@ -82,6 +84,8 @@ def main(argv=None):
             print(tool.feedback_markdown(a.snapshot_id))
             return 0
         result=tool.feedback(a.snapshot_id)
+    elif a.command=="trace":
+        result=HistoricalFeedback(repo,a.history_db).trace(a.conflict_id)
     elif a.command=="decision":
         tool=HistoricalFeedback(repo,a.history_db)
         tool.decide(a.conflict_id,a.status,a.reason)
