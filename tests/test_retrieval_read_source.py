@@ -279,6 +279,66 @@ class SourceRetrievalTests(unittest.TestCase):
                                              'start_line':1,'end_line':101}))
         self.assertIsNone(_validate_action({'tool':'shell','query':'python worker.py'}))
 
+    def test_explicit_named_function_reads_actual_body_before_synthesis(self):
+        class FinishModel:
+            def call(self, messages, tools=False, num_predict=None, **kwargs):
+                if num_predict == 180:
+                    return {'content':'{"action":"finish"}'}
+                return {'content':'The function returns fan_in_final at worker.py:6.'}
+        result=investigate_iteratively(
+            self.repo,'How does aggregate_results combine results?',
+            FinishModel(),
+            {'intent':'locate','symbols':[],'queries':['aggregate_results']},
+            budget=1400,max_steps=2,review_rounds=0)
+        self.assertTrue(result['implementation_read_planned'])
+        self.assertTrue(result['steps'])
+        self.assertEqual('read_source',result['steps'][0]['tool'])
+        excerpt=result['steps'][0]['observation']
+        self.assertIn('return "fan_in_final"',excerpt['content'])
+        self.assertIn('worker.py:6',excerpt['source_refs'])
+        self.assertEqual('exact_implementation_lines',excerpt['excerpt_kind'])
+        self.assertNotIn('other.py:',str(excerpt))
+
+    def test_implementation_excerpt_never_crosses_next_python_function(self):
+        from investigation_loop import _implementation_source_window
+        payload={'path':'service.py','content':
+            '10 | def process_item(x):\n'
+            '11 |     if not x:\n'
+            '12 |         raise ValueError("empty")\n'
+            '13 |     return x + 1\n'
+            '14 | \n'
+            '15 | def unrelated_secret():\n'
+            '16 |     return "not from process_item"\n'}
+        result=_implementation_source_window(payload,
+            'How does process_item validate x?',1800)
+        self.assertIn('raise ValueError',result['content'])
+        self.assertIn('return x + 1',result['content'])
+        self.assertNotIn('unrelated_secret',result['content'])
+        self.assertNotIn('service.py:15',result['source_refs'])
+
+    def test_fts_highlights_never_replace_actual_source(self):
+        (self.root / 'highlight.py').write_text(
+            'def highlight_marker():\n'
+            '    return "plain_content"\n',
+            encoding='utf-8')
+        build_intelligence(self.repo,Path(self.temp.name)/'output',verbose=False)
+        items=search_file_locations(self.repo,'highlight.py','highlight_marker',limit=8)
+        self.assertTrue(items)
+        matched=[x for x in items if x['line']==1]
+        self.assertTrue(matched)
+        self.assertIn('def highlight_marker()',matched[0]['excerpt'])
+        self.assertNotIn('[highlight_marker]',matched[0]['excerpt'])
+        self.assertEqual('raw_current_source',matched[0]['excerpt_source'])
+
+    def test_fts_secrets_not_exposed_as_raw_snippets(self):
+        (self.root / 'private.py').write_text(
+            'password = "should_not_appear_here_713"\n'
+            'def handle():\n'
+            '    return 1\n',encoding='utf-8')
+        build_intelligence(self.repo,Path(self.temp.name)/'output',verbose=False)
+        hits=search_file_locations(self.repo,'private.py','password',limit=8)
+        self.assertFalse(any('should_not_appear_here_713' in x['excerpt'] for x in hits))
+
     def test_source_is_read_without_execution(self):
         (self.root / 'never.py').write_text(
             'raise RuntimeError("executed")\n', encoding='utf-8')
