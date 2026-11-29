@@ -1,0 +1,211 @@
+"""Immutable, repository-scoped source snapshots for future knowledge indexing.
+
+No model calls and no Git mutations. Historical source is kept as compressed,
+content-addressed blobs; Git metadata is descriptive, not proof of correctness.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+from datetime import datetime, timezone
+import hashlib
+from pathlib import Path
+import sqlite3
+import subprocess
+import zlib
+
+from codebase import MAX_FILES, Repo
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _git(root: Path, *arguments: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ['git', '-C', str(root), *arguments], capture_output=True,
+            text=True, encoding='utf-8', errors='replace', timeout=10,
+            check=False)
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _git_state(root: Path) -> dict:
+    git_root = _git(root, 'rev-parse', '--show-toplevel')
+    if git_root is None:
+        return {'kind': 'directory', 'git_root': None, 'branch': None,
+                'commit': None, 'dirty': None}
+    branch = _git(root, 'symbolic-ref', '--quiet', '--short', 'HEAD')
+    commit = _git(root, 'rev-parse', 'HEAD')
+    status = _git(root, 'status', '--porcelain', '--untracked-files=normal')
+    return {'kind': 'git', 'git_root': git_root, 'branch': branch,
+            'commit': commit, 'dirty': bool(status) if status is not None else None}
+
+
+def _decode(raw: bytes) -> str:
+    if b'\x00' in raw:
+        raise ValueError('Binary source is not supported')
+    for encoding in ('utf-8-sig', 'cp932', 'utf-16'):
+        try:
+            return raw.decode(encoding)
+        except UnicodeError:
+            pass
+    return raw.decode('utf-8', errors='replace')
+
+
+class SourceVersionStore:
+    """Snapshot source *as observed*, including uncommitted worktree changes.
+
+    The first snapshot is a stable investigation baseline; later captures do
+    not replace it. The storage path is repository-scoped, not the global KB.
+    """
+
+    def __init__(self, repo: Repo, db_path: str | Path | None = None):
+        self.repo = repo
+        root_id = _sha(str(repo.root).encode('utf-8'))[:16]
+        self.db_path = (Path(db_path).expanduser().resolve() if db_path else
+                        Path.home() / '.local_code_agent' / 'source_versions' /
+                        (root_id + '.sqlite'))
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute('PRAGMA foreign_keys=ON')
+            conn.executescript('''
+                CREATE TABLE IF NOT EXISTS repository_meta (
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS source_blobs (
+                    sha256 TEXT PRIMARY KEY, data BLOB NOT NULL);
+                CREATE TABLE IF NOT EXISTS source_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    observed_at TEXT NOT NULL, kind TEXT NOT NULL,
+                    git_root TEXT, branch TEXT, git_commit TEXT,
+                    dirty INTEGER, is_baseline INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS snapshot_files (
+                    snapshot_id INTEGER NOT NULL REFERENCES source_snapshots(id),
+                    path TEXT NOT NULL, sha256 TEXT NOT NULL REFERENCES source_blobs(sha256),
+                    mtime_ns INTEGER NOT NULL,
+                    PRIMARY KEY(snapshot_id,path));
+                CREATE INDEX IF NOT EXISTS snapshot_files_sha ON snapshot_files(sha256);
+                CREATE TABLE IF NOT EXISTS source_index_entries (
+                    snapshot_id INTEGER NOT NULL,
+                    path TEXT NOT NULL, entry_id TEXT NOT NULL,
+                    kind TEXT NOT NULL, name TEXT NOT NULL,
+                    start_line INTEGER NOT NULL, end_line INTEGER NOT NULL,
+                    PRIMARY KEY(snapshot_id,path,entry_id),
+                    FOREIGN KEY(snapshot_id,path) REFERENCES snapshot_files(snapshot_id,path));
+                CREATE TABLE IF NOT EXISTS knowledge_nodes (
+                    node_id TEXT PRIMARY KEY,
+                    snapshot_id INTEGER NOT NULL,
+                    path TEXT NOT NULL, parent_id TEXT REFERENCES knowledge_nodes(node_id),
+                    level INTEGER NOT NULL, source_kind TEXT NOT NULL,
+                    summary TEXT NOT NULL, verification_status TEXT NOT NULL,
+                    start_line INTEGER NOT NULL, end_line INTEGER NOT NULL,
+                    FOREIGN KEY(snapshot_id,path) REFERENCES snapshot_files(snapshot_id,path));
+            ''')
+            recorded = conn.execute(
+                "SELECT value FROM repository_meta WHERE key='root'").fetchone()
+            if recorded and recorded[0] != str(repo.root):
+                raise ValueError('Version database belongs to another repository')
+            conn.execute("INSERT OR IGNORE INTO repository_meta VALUES ('root',?)",
+                         (str(repo.root),))
+            conn.commit()
+
+    def capture(self) -> int:
+        """Capture the complete permitted source inventory, not only search hits."""
+        state = _git_state(self.repo.root)
+        files = []
+        for source_file in self.repo.files(limit=MAX_FILES):
+            path = source_file.path
+            full = self.repo._safe(path)
+            raw = full.read_bytes()
+            _decode(raw)  # use the same source-text restrictions as Repo
+            files.append((path, _sha(raw), raw, full.stat().st_mtime_ns))
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute('PRAGMA foreign_keys=ON')
+            previous = conn.execute('SELECT id FROM source_snapshots ORDER BY id DESC LIMIT 1').fetchone()
+            if previous:
+                previous_files = dict(conn.execute(
+                    'SELECT path,sha256 FROM snapshot_files WHERE snapshot_id=?',
+                    (previous[0],)))
+                previous_state = conn.execute(
+                    'SELECT kind,git_root,branch,git_commit,dirty FROM source_snapshots WHERE id=?',
+                    (previous[0],)).fetchone()
+                current_state = (state['kind'], state['git_root'], state['branch'],
+                                 state['commit'], int(state['dirty']) if state['dirty'] is not None else None)
+                if previous_files == {p: h for p, h, _, _ in files} and previous_state == current_state:
+                    return previous[0]
+            is_baseline = int(not conn.execute('SELECT 1 FROM source_snapshots LIMIT 1').fetchone())
+            now = datetime.now(timezone.utc).isoformat()
+            cur = conn.execute('''INSERT INTO source_snapshots
+                (observed_at,kind,git_root,branch,git_commit,dirty,is_baseline)
+                VALUES (?,?,?,?,?,?,?)''',
+                (now, state['kind'], state['git_root'], state['branch'], state['commit'],
+                 int(state['dirty']) if state['dirty'] is not None else None, is_baseline))
+            snapshot_id = cur.lastrowid
+            for path, sha, raw, mtime in files:
+                conn.execute('INSERT OR IGNORE INTO source_blobs VALUES (?,?)',
+                             (sha, zlib.compress(raw)))
+                conn.execute('INSERT INTO snapshot_files VALUES (?,?,?,?)',
+                             (snapshot_id, path, sha, mtime))
+            conn.commit()
+            return snapshot_id
+
+    def baseline_id(self) -> int | None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            row = conn.execute('SELECT id FROM source_snapshots WHERE is_baseline=1').fetchone()
+            return row[0] if row else None
+
+    def snapshots(self) -> list[dict]:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(
+                'SELECT * FROM source_snapshots ORDER BY id')]
+
+    def read_raw(self, snapshot_id: int, path: str) -> bytes:
+        """Read historical bytes without touching current checkout."""
+        if not isinstance(path, str) or not path or Path(path).is_absolute() or '\\' in path or '..' in Path(path).parts:
+            raise ValueError('Only normalized relative file paths are allowed')
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            row = conn.execute('''SELECT b.sha256,b.data FROM snapshot_files AS f
+                JOIN source_blobs AS b ON b.sha256=f.sha256
+                WHERE f.snapshot_id=? AND f.path=?''', (snapshot_id, path)).fetchone()
+        if row is None:
+            raise KeyError('No source for this snapshot and path')
+        try:
+            raw = zlib.decompress(row[1])
+        except zlib.error as exc:
+            raise ValueError('Corrupt source snapshot') from exc
+        if _sha(raw) != row[0]:
+            raise ValueError('Historical source checksum mismatch')
+        return raw
+
+    def read_lines(self, snapshot_id: int, path: str, start: int, end: int) -> str:
+        if not isinstance(start, int) or not isinstance(end, int) or start < 1 or end < start:
+            raise ValueError('Invalid source line range')
+        lines = _decode(self.read_raw(snapshot_id, path)).splitlines()
+        return '\n'.join(f'{i} | {lines[i-1]}' for i in range(start, min(end, len(lines)) + 1))
+
+    def diff(self, older: int, newer: int) -> dict:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            a = dict(conn.execute('SELECT path,sha256 FROM snapshot_files WHERE snapshot_id=?', (older,)))
+            b = dict(conn.execute('SELECT path,sha256 FROM snapshot_files WHERE snapshot_id=?', (newer,)))
+            if not conn.execute('SELECT 1 FROM source_snapshots WHERE id=?', (older,)).fetchone() or not conn.execute('SELECT 1 FROM source_snapshots WHERE id=?', (newer,)).fetchone():
+                raise KeyError('Unknown source snapshot')
+        return {'added': sorted(set(b)-set(a)), 'deleted': sorted(set(a)-set(b)),
+                'changed': sorted(p for p in set(a)&set(b) if a[p] != b[p]),
+                'unchanged': sorted(p for p in set(a)&set(b) if a[p] == b[p])}
+
+    def record_index(self, snapshot_id: int, path: str, entries: list[dict]) -> None:
+        """Store deterministic entries only after checking their source ranges."""
+        source_lines = _decode(self.read_raw(snapshot_id, path)).splitlines()
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute('PRAGMA foreign_keys=ON')
+            for entry in entries:
+                lo, hi = entry['start_line'], entry['end_line']
+                if not isinstance(lo, int) or not isinstance(hi, int) or not 1 <= lo <= hi <= len(source_lines):
+                    raise ValueError('Index points outside source snapshot')
+                conn.execute('''INSERT OR REPLACE INTO source_index_entries
+                    (snapshot_id,path,entry_id,kind,name,start_line,end_line)
+                    VALUES (?,?,?,?,?,?,?)''',
+                    (snapshot_id,path,entry['entry_id'],entry['kind'],entry['name'],lo,hi))
+            conn.commit()
