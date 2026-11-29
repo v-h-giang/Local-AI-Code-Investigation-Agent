@@ -175,11 +175,13 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         rendered=[]
         for part in parts:
             title=f"{path}:{part.start_line}-{part.end_line}"
-            declaration=next(
-                (line.strip()[:160] for line in part.source_text.splitlines()
-                 if any(term in line.lower()
-                        for term in ("def ","subroutine ","function ","class ",
-                                     "module ","program "))),"")
+            declarations=[
+                line.strip()[:120] for line in part.source_text.splitlines()
+                if any(term in line.lower()
+                       for term in ("def ","subroutine ","function ","class ",
+                                    "module ","program "))
+            ]
+            declaration=" | ".join(declarations[:8])
             deterministic=("Source segment "+title+
                            (" | Symbols: "+", ".join(part.symbol_hints[:6])
                             if part.symbol_hints else "")+
