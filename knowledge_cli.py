@@ -1,0 +1,94 @@
+"""Opt-in CLI for version-scoped repository knowledge and investigation feedback.
+
+Requires only the existing codebase and source history; Ollama is optional.
+Usage: python knowledge_cli.py --project PATH --history-db DB tree-build --snapshot-id 1
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from codebase import Repo
+from hierarchical_knowledge import build_snapshot_tree
+from historical_feedback import HistoricalFeedback
+from knowledge_investigation import knowledge_navigation
+from model_context_budget import ModelContextBudget
+from source_versions import SourceVersionStore
+
+
+def main(argv=None):
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--project",required=True)
+    p.add_argument("--history-db",default=None)
+    sub=p.add_subparsers(dest="command",required=True)
+    sub.add_parser("capture")
+    build=sub.add_parser("tree-build")
+    build.add_argument("--snapshot-id",type=int,required=True)
+    build.add_argument("--revision",default="deterministic-v1")
+    build.add_argument("--max-lines",type=int,default=96)
+    build.add_argument("--summary-chars",type=int,default=3000)
+    build.add_argument("--max-nodes",type=int,default=100000)
+    build.add_argument("--llm-model",default=None)
+    build.add_argument("--host",default="http://127.0.0.1:11434")
+    build.add_argument("--num-ctx",type=int,default=2048)
+    build.add_argument("--num-predict",type=int,default=256)
+    build.add_argument("--max-llm-calls",type=int,default=0)
+    search=sub.add_parser("tree-search")
+    search.add_argument("--snapshot-id",type=int,required=True)
+    search.add_argument("query")
+    compare=sub.add_parser("compare")
+    compare.add_argument("--old",type=int,required=True)
+    compare.add_argument("--new",type=int,required=True)
+    feedback=sub.add_parser("feedback")
+    feedback.add_argument("--snapshot-id",type=int,required=True)
+    feedback.add_argument("--markdown",action="store_true")
+    decide=sub.add_parser("decision")
+    decide.add_argument("--conflict-id",required=True)
+    decide.add_argument("--status",required=True,choices=("acknowledged","resolved","dismissed"))
+    decide.add_argument("--reason",required=True)
+
+    a=p.parse_args(argv)
+    repo=Repo(a.project)
+    store=SourceVersionStore(repo,a.history_db)
+    if a.command=="capture":
+        sid=store.capture()
+        result={"snapshot_id":sid,"baseline_id":store.baseline_id(),
+                "snapshots":store.snapshots()}
+    elif a.command=="tree-build":
+        llm=None
+        budget=None
+        if a.llm_model:
+            if a.max_llm_calls<1:
+                p.error("LLM summary requires --max-llm-calls > 0")
+            from agent_core import Ollama
+            llm=Ollama(a.host,a.llm_model,num_ctx=a.num_ctx)
+            budget=ModelContextBudget(num_ctx=a.num_ctx,num_predict=a.num_predict,
+                                      safety_tokens=160)
+        result=build_snapshot_tree(repo,a.snapshot_id,version_db=a.history_db,
+               revision=a.revision,max_lines=a.max_lines,max_nodes=a.max_nodes,
+               summary_chars=a.summary_chars,llm=llm,context_budget=budget,
+               max_llm_calls=a.max_llm_calls)
+    elif a.command=="tree-search":
+        result=knowledge_navigation(repo,a.query,snapshot_id=a.snapshot_id,
+                                    version_db=a.history_db)
+    elif a.command=="compare":
+        result=HistoricalFeedback(repo,a.history_db).compare(a.old,a.new)
+    elif a.command=="feedback":
+        tool=HistoricalFeedback(repo,a.history_db)
+        if a.markdown:
+            print(tool.feedback_markdown(a.snapshot_id))
+            return 0
+        result=tool.feedback(a.snapshot_id)
+    elif a.command=="decision":
+        tool=HistoricalFeedback(repo,a.history_db)
+        tool.decide(a.conflict_id,a.status,a.reason)
+        result={"conflict_id":a.conflict_id,"status":a.status}
+    else:
+        raise AssertionError(a.command)
+    print(json.dumps(result,ensure_ascii=False,indent=2))
+    return 0
+
+
+if __name__=="__main__":
+    raise SystemExit(main())
