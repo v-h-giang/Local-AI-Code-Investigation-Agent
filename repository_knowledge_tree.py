@@ -17,7 +17,7 @@ from source_versions import SourceVersionStore, _decode
 
 
 TIERS = frozenset(('T0', 'T1', 'T2', 'T3'))
-STATES = frozenset(('pending', 'verified', 'disputed', 'stale'))
+STATES = frozenset(('pending', 'source_bound', 'verified', 'disputed', 'stale'))
 
 
 class RepositoryKnowledgeTree:
@@ -91,10 +91,15 @@ class RepositoryKnowledgeTree:
                 or type(snapshot_id) is not int or snapshot_id < 1):
             raise ValueError('Invalid knowledge node')
         evidence = evidence or []
-        if trust_tier == 'T3' and status == 'verified' and not evidence:
-            raise ValueError('Verified AI summary requires source evidence')
+        if trust_tier == 'T3' and status == 'verified':
+            raise ValueError('Semantic verification of AI summaries is not implemented')
+        if status == 'source_bound' and not evidence:
+            raise ValueError('Source-bound summary requires source evidence')
         with closing(sqlite3.connect(self.path)) as con:
             con.execute('PRAGMA foreign_keys=ON')
+            if con.execute('SELECT 1 FROM knowledge_tree_nodes WHERE node_id=?',
+                           (node_id,)).fetchone():
+                raise ValueError('Knowledge nodes are immutable; node_id already exists')
             if not con.execute('SELECT 1 FROM source_snapshots WHERE id=?',
                                (snapshot_id,)).fetchone():
                 raise ValueError('Unknown source version')
@@ -133,8 +138,10 @@ class RepositoryKnowledgeTree:
                 or verification_status not in STATES):
             raise ValueError('Invalid claim')
         evidence = evidence or []
-        if verification_status == 'verified' and not evidence:
-            raise ValueError('Verified claim requires source evidence')
+        if verification_status == 'verified':
+            raise ValueError('Semantic verification of AI claims is not implemented')
+        if verification_status == 'source_bound' and not evidence:
+            raise ValueError('Source-bound claim requires source evidence')
         with closing(sqlite3.connect(self.path)) as con:
             con.execute('PRAGMA foreign_keys=ON')
             row = con.execute('SELECT snapshot_id FROM knowledge_tree_nodes WHERE node_id=?',
