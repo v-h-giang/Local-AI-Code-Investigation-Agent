@@ -194,6 +194,7 @@ def run_benchmark(project: Path, history_db: Path, output: Path,
                     review_claims(repo,current,answer=raw.get("answer") or "",
                                   llm=model,version_db=store.db_path,
                                   num_ctx=num_ctx,max_claims=4))
+                raw["semantic_citation_review"]=one["citation_review"]["result"]
                 if old and old!=current:
                     raw["investigation_feedback"]=HistoricalFeedback(
                         repo,store.db_path).feedback(current)
