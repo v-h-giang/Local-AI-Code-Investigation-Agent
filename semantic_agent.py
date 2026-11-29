@@ -137,8 +137,24 @@ def main(argv=None):
         from evidence_acquisition import acquire_evidence
         def prefetch(repo, candidates, question, *, max_chars=3000,
                      limit=6, llm=None):
-            return acquire_evidence(repo,candidates,question,max_chars=max_chars,
-                                    limit=limit,mode=settings.compression_mode,llm=llm)
+            multi_window=os.environ.get('LOCAL_CODE_AGENT_MULTIWINDOW_PREFETCH','0')=='1'
+            expanded=list(candidates)
+            if multi_window:
+                # Source-indexed dense alternatives are merely new locations to
+                # inspect; no benchmark answer labels or invented line refs.
+                alternatives=dense_search(
+                    repo,question,database,embedder,limit=24,per_file=3)
+                windows={(x.get('path'),x.get('line_start',x.get('start_line')),
+                          x.get('line_end',x.get('end_line'))) for x in expanded
+                         if isinstance(x,dict)}
+                for row in alternatives:
+                    location=(row['path'],row['start_line'],row['end_line'])
+                    if location not in windows:
+                        expanded.append(row)
+                        windows.add(location)
+            return acquire_evidence(repo,expanded,question,max_chars=max_chars,
+                                    limit=limit,mode=settings.compression_mode,llm=llm,
+                                    max_windows_per_file=2 if multi_window else 1)
         investigation_loop._evidence_prefetch=prefetch
     return agent.main(remaining)
 
