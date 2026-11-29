@@ -12,6 +12,7 @@ from contextlib import closing
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -595,6 +596,16 @@ def _cli(argv=None):
                              chunk_lines=args.chunk_lines,overlap=args.overlap,
                              batch_size=args.batch_size,max_files=args.max_files,
                              progress=lambda row:print(json.dumps(row,ensure_ascii=False),flush=True))
+        # Optional immutable archival of already-computed vectors. The live
+        # semantic database and retrieval defaults remain unchanged.
+        if os.environ.get('LOCAL_CODE_AGENT_VERSIONED_EMBEDDINGS','0')=='1':
+            from source_versions import SourceVersionStore
+            from versioned_embeddings import archive_embeddings
+            db_override=os.environ.get('LOCAL_CODE_AGENT_VERSION_DB') or None
+            history=SourceVersionStore(repo,db_override)
+            snapshot_id=history.capture()
+            result['versioned_embedding_archive']=archive_embeddings(
+                repo,args.db,snapshot_id,version_db=history.db_path)
     else:
         if not args.query:
             p.error('--query is required for search')
