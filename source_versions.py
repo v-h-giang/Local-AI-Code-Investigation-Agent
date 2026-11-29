@@ -8,12 +8,14 @@ from __future__ import annotations
 from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import zlib
 
-from codebase import MAX_FILES, Repo
+from codebase import MAX_FILES, Repo, EXCLUDE_DIRS
+from language_registry import is_source_file
 
 
 def _sha(data: bytes) -> str:
@@ -110,16 +112,52 @@ class SourceVersionStore:
                          (str(repo.root),))
             conn.commit()
 
-    def capture(self) -> int:
-        """Capture the complete permitted source inventory, not only search hits."""
+    def capture(self, *, include_large: bool = False,
+                max_file_bytes: int = 32_000_000,
+                max_total_bytes: int = 256_000_000) -> int:
+        """Capture observed source bytes, preserving worktree changes.
+
+        include_large is opt-in and separate from legacy Code Intelligence.
+        Oversized files or inventories fail explicitly instead of silently
+        claiming full coverage. No source is executed or modified.
+        """
         state = _git_state(self.repo.root)
         files = []
-        for source_file in self.repo.files(limit=MAX_FILES):
-            path = source_file.path
-            full = self.repo._safe(path)
-            raw = full.read_bytes()
-            _decode(raw)  # use the same source-text restrictions as Repo
-            files.append((path, _sha(raw), raw, full.stat().st_mtime_ns))
+        total_bytes = 0
+        if include_large:
+            if (type(max_file_bytes) is not int or type(max_total_bytes) is not int
+                    or not 1_000_000 <= max_file_bytes <= 64_000_000
+                    or max_total_bytes < max_file_bytes):
+                raise ValueError("Invalid large-file byte limits")
+            inventory = []
+            for base, dirs, names in os.walk(self.repo.root,followlinks=False):
+                dirs[:]=sorted(d for d in dirs
+                               if d not in EXCLUDE_DIRS
+                               and not (Path(base)/d).is_symlink())
+                for name in sorted(names):
+                    full=Path(base)/name
+                    if full.is_symlink() or not is_source_file(full):
+                        continue
+                    if not full.resolve().is_relative_to(self.repo.root):
+                        continue
+                    inventory.append((full.relative_to(self.repo.root).as_posix(),full))
+                    if len(inventory)>MAX_FILES:
+                        raise ValueError("Large source snapshot exceeds MAX_FILES")
+        else:
+            inventory=[(sf.path,self.repo._safe(sf.path))
+                       for sf in self.repo.files(limit=MAX_FILES)]
+        for path, full in inventory:
+            size=full.stat().st_size
+            if include_large and size>max_file_bytes:
+                raise ValueError("Large source file exceeds configured limit: "+path)
+            total_bytes+=size
+            if include_large and total_bytes>max_total_bytes:
+                raise ValueError("Large source inventory exceeds total byte limit")
+            raw=full.read_bytes()
+            if include_large and len(raw)>max_file_bytes:
+                raise ValueError("Large source file grew during capture: "+path)
+            _decode(raw)
+            files.append((path,_sha(raw),raw,full.stat().st_mtime_ns))
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute('PRAGMA foreign_keys=ON')
             previous = conn.execute('SELECT id FROM source_snapshots ORDER BY id DESC LIMIT 1').fetchone()
