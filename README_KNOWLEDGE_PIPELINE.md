@@ -63,7 +63,7 @@ hai biến phù hợp với môi trường máy:
     python3 knowledge_cli.py --project "$CODEBASE" --history-db "$HISTORY" \
         tree-build --snapshot-id 1 --path excel_optimized.py \
         --revision qwen-excel-A-r1 --max-lines 12 --num-ctx 2048 \
-        --llm-model qwen3:0.6b --max-llm-calls 8
+        --llm-model "$MODEL" --max-llm-calls 8
 
 Đường dẫn mẫu không thay thế đường dẫn thật. Không xóa history. Nếu
 source/summary không vừa num_ctx, LLM summary không được tuyên bố đầy đủ;
@@ -148,8 +148,13 @@ kết quả GitHub Actions không thay thế cho phép đo Ollama thật.
     ollama list
     curl -fsS http://127.0.0.1:11434/api/tags
 
-    # Nếu model chưa tồn tại: ollama pull qwen3:0.6b
-    export MODEL="qwen3:0.6b"
+    # Ưu tiên model của app (qwen3:8b) nếu Debian đã cài.
+    # Nếu không, script dùng model sinh văn bản duy nhất đang có.
+    # Có nhiều model thì xem 'ollama list' rồi tự chọn MODEL.
+    # Bỏ cấu hình qwen3:0.6b từ lệnh hướng dẫn cũ:
+    unset MODEL
+    ollama list
+    # Có thể chọn thủ công bằng: export MODEL="tag-model-da-cai"
     export NUM_CTX="2048"
     export MAX_CALLS="36"
     export QUESTIONS_LIMIT="2"
