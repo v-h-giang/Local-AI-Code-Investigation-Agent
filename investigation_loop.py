@@ -384,6 +384,14 @@ def _action_suggestion(llm,question,plan,history,used,remaining,file_discovery=N
                                 {'role':'user','content':prompt}],tools=False,num_predict=180).get('content',''))
 
 
+def _answer_likely_truncated(answer):
+    """High-confidence incomplete syntax detector, not semantic verification."""
+    if not isinstance(answer,str) or not answer.strip():
+        return True
+    text=answer.rstrip()
+    return text[-1] in (',', ':', '(', '[', '{', '\\') or text.count(chr(96))%2 == 1
+
+
 def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,planner='qwen-json-plan',planning_error=None,review_rounds=1):
     """Run at most max_steps allowlisted tools; then synthesize bounded evidence.
 
@@ -714,6 +722,31 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
             '\nTool observations: '+json.dumps(answer_view,ensure_ascii=False)[:max_chars])
     answer=(llm.call([{'role':'system','content':instructions},
                       {'role':'user','content':prompt}],tools=False,num_predict=340).get('content') or '').strip()
+    completion_status='complete_by_format_heuristic'
+    if _answer_likely_truncated(answer):
+        # One bounded continuation using the SAME source observations.
+        # The result still needs citation and answer correctness evaluation.
+        completion_status='incomplete_after_retry'
+        try:
+            continuation=(llm.call(
+                [{'role':'system','content':instructions+
+                  ' Continue using only the same observations and citations.'},
+                 {'role':'user','content':prompt+
+                  '\nIncomplete ending:\n'+answer[-1400:]+
+                  '\nComplete only the unfinished ending; do not repeat.'}],
+                tools=False,num_predict=220).get('content') or '').strip()
+            if continuation:
+                if answer and continuation.startswith(answer[:min(60,len(answer))]):
+                    answer=continuation
+                elif answer:
+                    answer+=(' ' if answer[-1] in (',',':') else '\n')+continuation
+                else:
+                    answer=continuation
+                if not _answer_likely_truncated(answer):
+                    completion_status='auto_continued'
+        except (OSError,RuntimeError,ValueError,TypeError,ConnectionError):
+            pass
+    result['answer_completion_status']=completion_status
     # Validate the generated citation strings. The answer is not a verified proof.
     mentioned=set(re.findall(r'(?<!\w)([\w./\\-]+\.[A-Za-z0-9]+:\d+)\b',answer))
     unsupported=sorted(mentioned-set(citations))
