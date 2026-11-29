@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from benchmark.ollama_e2e import run_benchmark
+from benchmark.ollama_e2e import run_benchmark, _answer_source_refs
 from codebase import Repo
 from source_versions import SourceVersionStore
 
@@ -73,6 +73,12 @@ class RealRunnerOfflineTests(unittest.TestCase):
                       "gold":[{"path":"excel_optimized.py",
                                "anchor":"def translate_excel_file("}]}]}))
 
+    def test_final_answer_gold_citations_are_not_all_observed_citations(self):
+        observed=['source.py:8','source.py:20','other.py:2']
+        answer='Only source.py:20 and fabricated.py:99 were discussed.'
+        self.assertEqual(['source.py:20'],
+                         _answer_source_refs(answer,observed))
+
     def test_fake_model_exercises_full_pipeline_and_telemetry_contract(self):
         fake=FakeMeasuredModel()
         report=run_benchmark(
@@ -90,6 +96,10 @@ class RealRunnerOfflineTests(unittest.TestCase):
         investigations=report["phases"]["investigations"]
         self.assertEqual(1,len(investigations))
         self.assertIn("citation_review",investigations[0])
+        self.assertIn("answer_completion_status",investigations[0])
+        self.assertIn("implementation_read_observed",investigations[0])
+        self.assertIn("answer_source_citations",investigations[0])
+        self.assertIn("answer_cited_gold_spans",investigations[0])
         self.assertFalse(
             investigations[0]["citation_review"]["result"]["semantic_entailment_verified"])
         self.assertEqual(len(fake.calls)*16,report["usage"]["prompt_eval_tokens"])
