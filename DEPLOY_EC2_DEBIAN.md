@@ -132,4 +132,4 @@ Sources:
 - https://compute.info/vm/aws/g6-xlarge/
 
 
-**Low-memory note:** The default Nemotron E4B model may need more than 5 GiB free physical RAM. The agent warns below that threshold every 30 seconds while running (throttled repeated notifications); use `--model qwen3:4b` if installed and memory-constrained. This is advisory, not automatic swapping of models.
+**Low-memory note:** The default Nemotron E4B model may need more than 5 GiB free physical RAM. Startup 5 GiB guidance appears only if the selected model is confirmed *not loaded* by Ollama /api/ps. Resident models have already reserved their memory; the 30-second monitor warns only for critical available RAM (<=1 GiB), throttled to once every 5 minutes. An explicitly selected lighter `--model qwen3:4b` may be appropriate *before* loading if RAM is insufficient. This is advisory, not automatic swapping of models.
