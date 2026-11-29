@@ -191,6 +191,11 @@ def run_benchmark(project: Path, history_db: Path, output: Path,
                 one.update(case_id=case["id"],question=question,
                            answer=raw.get("answer"),
                            answer_status=raw.get("answer_status"),
+                           answer_completion_status=raw.get("answer_completion_status"),
+                           implementation_read_planned=raw.get("implementation_read_planned",False),
+                           implementation_read_observed=any(
+                               row.get("tool")=="read_source"
+                               for row in raw.get("steps",[])),
                            source_citations=raw.get("source_citations",[]),
                            gold_spans=len(gold[case["id"]]),
                            cited_gold_spans=_gold_hits(raw,gold[case["id"]]))
