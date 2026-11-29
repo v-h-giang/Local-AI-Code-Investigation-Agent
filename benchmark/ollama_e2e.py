@@ -102,8 +102,17 @@ def run_benchmark(project: Path, history_db: Path, output: Path,
         raise ValueError("Invalid summary call limit")
     project=project.expanduser().resolve(strict=True)
     output=output.expanduser().resolve()
+    if output==project or project in output.parents:
+        raise ValueError("Benchmark output must be outside the investigated source")
+    if history_db.expanduser().resolve()==project or project in history_db.expanduser().resolve().parents:
+        raise ValueError("History DB must be outside the investigated source")
     output.mkdir(parents=True,exist_ok=True)
     head=_head(project)
+    original_status=subprocess.run(
+        ["git","-C",str(project),"status","--porcelain","--untracked-files=normal"],
+        capture_output=True,text=True,timeout=30,check=True).stdout
+    if original_status.strip():
+        raise ValueError("Benchmark requires a clean source checkout")
     if expected_commit and head!=expected_commit:
         raise ValueError("Wrong codebase commit: expected "+expected_commit+
                          " but found "+head)
@@ -136,6 +145,8 @@ def run_benchmark(project: Path, history_db: Path, output: Path,
     monitor=MemorySampler()
     try:
         with monitor:
+            if ollama is None:
+                report["phases"]["preflight"]=_phase(model,lambda: model.probe())
             # Historical summary A is generated from immutable A, not B.
             summary_snapshot=old if old is not None else current
             report["phases"]["historical_summary"]=_phase(model,lambda:
@@ -213,6 +224,14 @@ def run_benchmark(project: Path, history_db: Path, output: Path,
         raise
     finally:
         report["total_wall_seconds"]=round(time.perf_counter()-started,3)
+        try:
+            current_status=subprocess.run(
+                ["git","-C",str(project),"status","--porcelain",
+                 "--untracked-files=normal"],capture_output=True,text=True,
+                 timeout=30,check=True).stdout
+            report["source_modified"]=_head(project)!=head or current_status!=original_status
+        except (OSError,subprocess.SubprocessError,ValueError):
+            report["source_modified"]=None
         report["usage"]=model.usage() if callable(getattr(model,"usage",None)) else None
         report["memory"]=monitor.report()
         report["finished_at_utc"]=datetime.now(timezone.utc).isoformat()
