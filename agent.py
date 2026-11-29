@@ -5,10 +5,10 @@ import json
 import sys
 from pathlib import Path
 from codebase import Repo
-from agent_core import DEFAULT_OLLAMA_MODEL, Investigator, Ollama, OllamaError
+from agent_core import DEFAULT_OLLAMA_MODEL, Investigator, Ollama, OllamaError, validate_reasoning_model
 from exporter import export_design, export_static
 from overview import export_overview
-from system_memory import print_ram_status
+from system_memory import RamMonitor, print_ram_status
 
 
 def main(argv=None):
@@ -35,34 +35,34 @@ def main(argv=None):
     d = sub.add_parser('doctor', help='Verify Ollama and report source summary')
     d.add_argument('--probe', action='store_true', help='Actually load model and generate a tiny reply')
     sub.add_parser('index', help='Rebuild local SQLite FTS search index')
-    s = sub.add_parser('architecture', help='Static scan by default; --auto-investigate-top starts the full local Qwen workflow')
+    s = sub.add_parser('architecture', help='Static scan by default; --auto-investigate-top starts the full local Nemotron workflow')
     s.add_argument('--out', default='output/architecture', help='Output folder')
     s.add_argument('--ai-summary', action='store_true', help='Summarize each module using local Ollama (optional)')
     s.add_argument('--auto-investigate-top',type=lambda value: 20 if value.lower() == 'max' else int(value),
                    nargs='?',const=5,default=0,metavar='N|max',
                    help='Complete local workflow: omit value for Top 5; use 1-20 or max for every generated question (up to 20)')
-    s.add_argument('--ai-suggestions',action='store_true',help='Qwen ranks and critiques source-backed question candidates (also on with --auto-investigate-top)')
+    s.add_argument('--ai-suggestions',action='store_true',help='Nemotron ranks and critiques source-backed question candidates (also on with --auto-investigate-top)')
     s.add_argument('--non-ai-suggestions','--no-ai-suggestions',action='store_true',dest='no_ai_suggestions',
-                   help='Skip local Qwen question ranking; use source-grounded deterministic ordering')
-    s.add_argument('--question-review-rounds',type=int,default=2,help='Local Qwen question ranking passes, 1-3 (default 2)')
+                   help='Skip local Nemotron question ranking; use source-grounded deterministic ordering')
+    s.add_argument('--question-review-rounds',type=int,default=2,help='Local Nemotron question ranking passes, 1-3 (default 2)')
     s.add_argument('--investigation-review-rounds',type=int,default=1,help='Evidence critic passes per investigation, 0-2')
-    s.add_argument('--non-investigation-review',action='store_true',help='Skip extra Qwen evidence-review passes for investigations')
+    s.add_argument('--non-investigation-review',action='store_true',help='Skip extra Nemotron evidence-review passes for investigations')
     s.add_argument('--synthesize',action='store_true',help='Generate system report even without --auto-investigate-top (already on when auto investigation is enabled)')
     s.add_argument('--non-synthesize','--non-synthesis',action='store_true',dest='non_synthesize',
                    help='Skip final system-knowledge synthesis in the automatic workflow')
     s.add_argument('--synthesis-review-rounds',type=int,default=2,help='System synthesis critic passes, 0-2')
-    s.add_argument('--non-synthesis-review',action='store_true',help='Skip Qwen critic passes during final synthesis')
-    s.add_argument('--non-review',action='store_true',help='Skip extra Qwen critique passes in question ranking, investigations and synthesis')
+    s.add_argument('--non-synthesis-review',action='store_true',help='Skip Nemotron critic passes during final synthesis')
+    s.add_argument('--non-review',action='store_true',help='Skip extra Nemotron critique passes in question ranking, investigations and synthesis')
     s.add_argument('--max-llm-calls',type=int,default=None,
                    help='Hard local Ollama call limit; auto workflow default 160, otherwise 80')
     s = sub.add_parser('intelligence', help='Incrementally build symbol/call/search/SQL intelligence index')
     s.add_argument('--out', default='output/architecture')
-    s = sub.add_parser('investigate', help='Investigate with local Qwen by default; --non-ai for retrieval only')
+    s = sub.add_parser('investigate', help='Investigate with local Nemotron by default; --non-ai for retrieval only')
     s.add_argument('question'); s.add_argument('--budget',type=int,default=2400)
     s.add_argument('--max-steps',type=int,default=4,help='Maximum read-only tool investigation steps (1-12; default 4)')
-    s.add_argument('--review-rounds',type=int,default=1,help='Local Qwen evidence review passes (0-2)')
+    s.add_argument('--review-rounds',type=int,default=1,help='Local Nemotron evidence review passes (0-2)')
     s.add_argument('--max-llm-calls',type=int,default=80,help='Hard limit for this investigation')
-    s.add_argument('--non-ai',action='store_true',help='Disable Qwen and use local lexical evidence retrieval only')
+    s.add_argument('--non-ai',action='store_true',help='Disable Nemotron and use local lexical evidence retrieval only')
     for command_name in ('architecture', 'investigate'):
         target = sub.choices[command_name]
         target.add_argument('--non-markdown', '--no-markdown', action='store_true', dest='no_markdown',
@@ -75,7 +75,7 @@ def main(argv=None):
                             help='Explicitly update original Draw.io files; backups in middle-files/drawio-baselines')
         target.add_argument('--diagram-type', choices=('auto', 'flow', 'impact', 'symbol'),
                             default='auto', help='Evidence-diagram type (never invents execution links)')
-    s = sub.add_parser('synthesize',help='Hierarchical local Qwen synthesis of architecture and prior investigations')
+    s = sub.add_parser('synthesize',help='Hierarchical local Nemotron synthesis of architecture and prior investigations')
     s.add_argument('--out',default='output/architecture',help='Existing architecture output folder')
     s.add_argument('--review-rounds',type=int,default=2,help='Final local evidence-review passes (0-2)')
     s.add_argument('--max-llm-calls',type=int,default=80,help='Hard limit for Ollama calls')
@@ -118,6 +118,10 @@ def main(argv=None):
     s.add_argument('--topic',default=''); s.add_argument('--out',default=None)
     s.add_argument('--max-batches',type=int,default=None,help='Optional debug-only cap; default: no limit'); s.add_argument('--files-per-batch',type=int,choices=[1,2],default=1); s.add_argument('--no-resume',action='store_true')
     a = p.parse_args(argv)
+    try:
+        a.model = validate_reasoning_model(a.model)
+    except ValueError as exc:
+        p.error(str(exc))
     # Automatic investigation is an opt-in switch, but once enabled it activates
     # the complete recommended workflow without a long list of positive flags.
     # A 'non-' flag always takes precedence over the corresponding default.
@@ -138,7 +142,8 @@ def main(argv=None):
         # it before reuse by architecture cache or hierarchical synthesis.
         report_session = ReportSession(a.out,a.report_format)
         report_session.restore()
-    print_ram_status()
+    print_ram_status(model=a.model)
+    ram_monitor = RamMonitor(model=a.model).start()
     try:
         if a.command=='knowledge':
             from knowledge_base import build_knowledge, query_knowledge, related_concepts, knowledge_status
@@ -404,6 +409,7 @@ def main(argv=None):
     except (OllamaError,ValueError,OSError,KeyboardInterrupt) as e:
         print('ERROR:',e,file=sys.stderr);return 1
     finally:
+        ram_monitor.stop()
         if report_session is not None:
             # Also publish partial results if a later stage raises an error.
             report_session.finalize()
