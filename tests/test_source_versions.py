@@ -52,6 +52,22 @@ class SourceVersionTests(unittest.TestCase):
         self.assertEqual(['sample.f90'], self.store.diff(b, c)['deleted'])
         self.assertIn('module sample', self.store.read_lines(a, 'sample.f90', 1, 1))
 
+    def test_direct_t1_writes_cannot_overwrite_historical_index(self):
+        sid = self.store.capture()
+        exact = {'entry_id':'module-1','kind':'module','name':'sample',
+                 'start_line':1,'end_line':3}
+        self.store.record_index(sid,'sample.f90',[exact])
+        self.store.record_index(sid,'sample.f90',[exact])
+        with self.assertRaisesRegex(ValueError,'immutable'):
+            self.store.record_index(sid,'sample.f90',[
+                dict(exact,name='different')])
+        with closing(sqlite3.connect(self.store.db_path)) as conn:
+            current=conn.execute("""SELECT kind,name,start_line,end_line
+                FROM source_index_entries
+                WHERE snapshot_id=? AND path=? AND entry_id=?""",
+                (sid,'sample.f90','module-1')).fetchone()
+        self.assertEqual(('module','sample',1,3),current)
+
     def test_wrong_repo_and_tampered_blob(self):
         sid = self.store.capture()
         other = Path(self.temp.name) / 'other'
