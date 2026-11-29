@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "repository": "v-h-giang/Local-Document-Translation-Agent",
+  "commits": [
+    "1fbad0d22d4540a30969e1594c2435242a55d4d6",
+    "fd69c593f0e3c626917e85119379c9cb9ec53b68"
+  ],
+  "note": "Human-reviewed source anchors verified at both pinned commits; gold paths and anchors are evaluation-only and never passed to search/index functions.",
+  "cases": [
+    {
+      "id": "markdown_translation",
+      "question": "How does translate_chunk translate Markdown text and handle failures?",
+      "gold": [
+        {
+          "path": "run_translate_all.py",
+          "anchor": "def translate_chunk("
+        }
+      ]
+    },
+    {
+      "id": "excel_workbook",
+      "question": "Where does translate_excel_file coordinate Excel workbook translation?",
+      "gold": [
+        {
+          "path": "excel_translate.py",
+          "anchor": "def translate_excel_file("
+        }
+      ]
+    },
+    {
+      "id": "batch_translation",
+      "question": "How does translate_context_batch process translation requests?",
+      "gold": [
+        {
+          "path": "translation_batch.py",
+          "anchor": "def translate_context_batch("
+        }
+      ]
+    },
+    {
+      "id": "technical_literals",
+      "question": "How are protected technical literals located in source text?",
+      "gold": [
+        {
+          "path": "technical_literals.py",
+          "anchor": "def protected_spans("
+        }
+      ]
+    },
+    {
+      "id": "language_pair",
+      "question": "How does validate_pair validate source and target languages?",
+      "gold": [
+        {
+          "path": "language_pairs.py",
+          "anchor": "def validate_pair("
+        }
+      ]
+    },
+    {
+      "id": "uno_checkpoint",
+      "question": "How does load_checkpoint restore LibreOffice checkpoint state?",
+      "gold": [
+        {
+          "path": "libreoffice_uno_worker.py",
+          "anchor": "def load_checkpoint("
+        }
+      ]
+    },
+    {
+      "id": "spreadsheet_backend",
+      "question": "How does translate_spreadsheet choose and invoke the spreadsheet translation backend?",
+      "gold": [
+        {
+          "path": "spreadsheet_backend.py",
+          "anchor": "def translate_spreadsheet("
+        }
+      ]
+    },
+    {
+      "id": "rich_text_alignment",
+      "question": "How does align_rich_text_runs align translated rich text segments?",
+      "gold": [
+        {
+          "path": "rich_text_alignment.py",
+          "anchor": "def align_rich_text_runs("
+        }
+      ]
+    }
+  ]
+}
