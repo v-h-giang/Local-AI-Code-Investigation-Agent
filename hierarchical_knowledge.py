@@ -155,8 +155,14 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                 "nodes_created":0,"nodes_reused":existing_nodes,"llm_calls":0,
                 "llm_summaries":0}
     counter={"nodes_created":0,"nodes_reused":0,"llm_calls":0,"llm_summaries":0}
-    def try_llm(source, context, fallback):
+    def try_llm(source, context, fallback, stage="segment"):
         if llm is None or counter["llm_calls"]>=max_llm_calls:
+            return fallback,"T1"
+        # With at least five calls, preserve one opportunity for later levels
+        # so a small CPU model does not exhaust all calls in the first file.
+        reserve=({"segment":4,"group":3,"file":2,"module":1,"project":0}
+                 .get(stage,0) if max_llm_calls>=5 else 0)
+        if max_llm_calls-counter["llm_calls"]<=reserve:
             return fallback,"T1"
         counter["llm_calls"]+=1  # count failed calls toward the hard cap too
         try:
@@ -188,7 +194,7 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                            (" | Source declaration: "+declaration if declaration else ""))
             evidence=[{"path":path,"start_line":part.start_line,"end_line":part.end_line}]
             summary,tier=try_llm(part.numbered_text,title,
-                                  deterministic[:summary_chars])
+                                  deterministic[:summary_chars],"segment")
             rendered.append((part,summary,tier,evidence))
         segments[path]=rendered
         groups=[]
@@ -202,7 +208,7 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                 f"{group['kind']} {group['name']} ({lo}-{hi})\n"+group_input,
                 summary_chars) or group["name"][:summary_chars]
             group_summary,group_tier=try_llm(
-                group_input,f"{group['kind']} {group['name']}",fallback)
+                group_input,f"{group['kind']} {group['name']}",fallback,"group")
             groups.append((group,group_summary,group_tier))
         group_summaries[path]=groups
         child_summaries="\n".join(
@@ -214,7 +220,7 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         source_for_file=group_context+"\n"+child_summaries if groups else child_summaries
         fallback=_excerpt(child_summaries,summary_chars) or ("File "+path)[:summary_chars]
         summaries[path],file_tiers[path]=try_llm(
-            source_for_file,"file "+path,fallback)
+            source_for_file,"file "+path,fallback,"file")
     module_summaries={}
     module_tiers={}
     module_evidence={}
@@ -225,7 +231,7 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         fallback=_excerpt("Module "+module+"\n"+child_summaries,
                           summary_chars) or ("Module "+module)
         module_summaries[module],module_tiers[module]=try_llm(
-            child_summaries,"module "+module,fallback)
+            child_summaries,"module "+module,fallback,"module")
         module_evidence[module]=[
             {"path":path,"start_line":1,"end_line":
              len(_decode(store.read_raw(snapshot_id,path)).splitlines())}
@@ -236,7 +242,7 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
     root_fallback=_excerpt("Repository snapshot "+str(snapshot_id)+
                            "\nSource files: "+str(len(files)),summary_chars)
     root_input="\n".join(f"{name}: {value}" for name,value in module_summaries.items())
-    root_summary,root_tier=try_llm(root_input,"repository",root_fallback)
+    root_summary,root_tier=try_llm(root_input,"repository",root_fallback,"project")
     all_evidence=[ev for rows in module_evidence.values() for ev in rows]
     specs=[{"node_id":project_id,"snapshot_id":snapshot_id,
             "node_kind":"project","trust_tier":root_tier,
