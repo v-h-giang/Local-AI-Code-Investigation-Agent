@@ -49,6 +49,21 @@ def main(argv=None):
     feedback.add_argument("--markdown",action="store_true")
     trace=sub.add_parser("trace")
     trace.add_argument("--conflict-id",required=True)
+    refresh=sub.add_parser("refresh")
+    refresh.add_argument("--old",type=int,required=True)
+    refresh.add_argument("--new",type=int,required=True)
+    refresh.add_argument("--revision",default=None)
+    refresh.add_argument("--max-lines",type=int,default=24)
+    refresh.add_argument("--llm-model",default=None)
+    refresh.add_argument("--num-ctx",type=int,default=2048)
+    refresh.add_argument("--num-predict",type=int,default=180)
+    refresh.add_argument("--max-llm-calls",type=int,default=0)
+    review=sub.add_parser("citation-review")
+    review.add_argument("--snapshot-id",type=int,required=True)
+    review.add_argument("--answer-file",type=Path,required=True)
+    review.add_argument("--llm-model",default=None)
+    review.add_argument("--num-ctx",type=int,default=2048)
+    review.add_argument("--max-claims",type=int,default=8)
     decide=sub.add_parser("decision")
     decide.add_argument("--conflict-id",required=True)
     decide.add_argument("--status",required=True,choices=("acknowledged","resolved","dismissed"))
@@ -88,6 +103,31 @@ def main(argv=None):
         result=tool.feedback(a.snapshot_id)
     elif a.command=="trace":
         result=HistoricalFeedback(repo,a.history_db).trace(a.conflict_id)
+    elif a.command=="refresh":
+        from incremental_knowledge_refresh import refresh_changed_knowledge
+        llm=None
+        budget=None
+        if a.llm_model:
+            if a.max_llm_calls<1:
+                p.error("LLM refresh requires --max-llm-calls >0")
+            from agent_core import Ollama
+            llm=Ollama(model=a.llm_model,num_ctx=a.num_ctx)
+            budget=ModelContextBudget(num_ctx=a.num_ctx,num_predict=a.num_predict,
+                                      safety_tokens=160)
+        result=refresh_changed_knowledge(
+            repo,a.old,a.new,version_db=a.history_db,
+            revision=a.revision,max_lines=a.max_lines,
+            llm=llm,context_budget=budget,max_llm_calls=a.max_llm_calls)
+    elif a.command=="citation-review":
+        from semantic_citation_review import review_claims
+        source=a.answer_file.read_text(encoding="utf-8")
+        llm=None
+        if a.llm_model:
+            from agent_core import Ollama
+            llm=Ollama(model=a.llm_model,num_ctx=a.num_ctx)
+        result=review_claims(
+            repo,a.snapshot_id,version_db=a.history_db,
+            answer=source,llm=llm,num_ctx=a.num_ctx,max_claims=a.max_claims)
     elif a.command=="decision":
         tool=HistoricalFeedback(repo,a.history_db)
         tool.decide(a.conflict_id,a.status,a.reason)
