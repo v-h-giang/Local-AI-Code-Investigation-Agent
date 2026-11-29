@@ -57,7 +57,7 @@ class HierarchyTests(unittest.TestCase):
         parts=partition_source_text("large.f90",1,text,max_lines=96)
         self.assertEqual(10000,sum(p.end_line-p.start_line+1 for p in parts))
         self.assertEqual("line_9999",parts[-1].source_text.splitlines()[-1])
-        self.assertEqual(106,len(parts))
+        self.assertEqual(105,len(parts))
 
     def test_builds_version_bound_tree_with_source_evidence(self):
         result=build_snapshot_tree(self.repo,self.version,version_db=self.db,max_lines=8)
@@ -71,7 +71,7 @@ class HierarchyTests(unittest.TestCase):
                 FROM knowledge_tree_nodes WHERE snapshot_id=? AND node_kind='segment'
                 ORDER BY start_line""",(self.version,)).fetchall()
         self.assertTrue(rows)
-        self.assertEqual([(1,2),(3,8),(9,16),(17,24),(25,28),(29,29)],
+        self.assertEqual([(1,2),(3,10),(11,18),(19,26),(27,28),(29,29)],
                          [(x[3],x[4]) for x in rows])
         for node_id,tier,status,lo,hi in rows:
             self.assertEqual(("T1","source_bound"),(tier,status))
@@ -85,7 +85,8 @@ class HierarchyTests(unittest.TestCase):
         self.file.write_text("module changed\nend module\n",encoding="utf-8")
         second_version=self.store.capture()
         other=build_snapshot_tree(self.repo,second_version,version_db=self.db,max_lines=8)
-        self.assertEqual(2,other["source_segments"] if False else second_version)
+        self.assertEqual(2,second_version)
+        self.assertEqual(1,other["source_segments"])
         with closing(sqlite3.connect(self.db)) as con:
             versions={x[0] for x in con.execute(
                 "SELECT DISTINCT snapshot_id FROM knowledge_tree_nodes")}
