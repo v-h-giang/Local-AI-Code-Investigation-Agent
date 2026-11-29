@@ -508,6 +508,20 @@ def _save_markdown(dest, investigation_id, question, result, evidence, rejected,
     if rejected:
         lines += ['## References không hợp lệ / ngoài phạm vi', '',
                   *[f'- `{r}`' for r in rejected[:15]], '']
+    citation_review = result.get('semantic_citation_review')
+    if isinstance(citation_review,dict):
+        lines += ['## Semantic Citation Review', '',
+                  'Đánh giá model chỉ là nhận định tạm thời; không tự xác minh ngữ nghĩa.', '',
+                  '- Snapshot kiểm tra: ' + str(citation_review.get('snapshot_id','unknown')),
+                  '- Số nhận định đã kiểm tra: ' + str(citation_review.get('claims_reviewed',0)),
+                  '- Số nhận định model đánh giá được hỗ trợ: ' +
+                  str(citation_review.get('model_supported_count',0)), '']
+        for item in (citation_review.get('results') or [])[:12]:
+            if isinstance(item,dict):
+                status=str(item.get('status','unreviewed'))
+                statement=str(item.get('statement','')).replace(chr(96),"'")[:190]
+                lines += ['- ' + status + ': ' + statement]
+        lines += ['']
     feedback = result.get('investigation_feedback')
     if isinstance(feedback,dict):
         lines += ['## Investigation Feedback', '',
