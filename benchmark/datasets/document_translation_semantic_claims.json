@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "repository": "v-h-giang/Local-Document-Translation-Agent",
+  "source_commit": "fd69c593f0e3c626917e85119379c9cb9ec53b68",
+  "note": "Human-reviewed static source claims from pinned B. Labels denote what visible source code entails, not runtime tests; never passed to the local judge.",
+  "cases": [
+    {
+      "id": "same_language_rejected",
+      "expected": "supported",
+      "statement": "validate_pair raises ValueError if source and target normalize to the same language.",
+      "refs": [
+        "language_pairs.py:59-63"
+      ]
+    },
+    {
+      "id": "same_language_allowed_false",
+      "expected": "contradicted",
+      "statement": "validate_pair accepts identical normalized source and target languages without raising an error.",
+      "refs": [
+        "language_pairs.py:59-63"
+      ]
+    },
+    {
+      "id": "invalid_backend_rejected",
+      "expected": "supported",
+      "statement": "The SPREADSHEET_BACKEND setting rejects values outside auto, excel, and libreoffice.",
+      "refs": [
+        "spreadsheet_backend.py:365-369"
+      ]
+    },
+    {
+      "id": "csv_backend_allowed_false",
+      "expected": "contradicted",
+      "statement": "The SPREADSHEET_BACKEND setting explicitly accepts csv as a valid backend.",
+      "refs": [
+        "spreadsheet_backend.py:365-369"
+      ]
+    },
+    {
+      "id": "nonstring_literals_rejected",
+      "expected": "supported",
+      "statement": "protected_spans raises TypeError if text is not an instance of str.",
+      "refs": [
+        "technical_literals.py:61-65"
+      ]
+    },
+    {
+      "id": "nonstring_is_converted_false",
+      "expected": "contradicted",
+      "statement": "protected_spans automatically converts nonstring inputs to strings instead of raising TypeError.",
+      "refs": [
+        "technical_literals.py:61-65"
+      ]
+    },
+    {
+      "id": "empty_batch_returns_empty",
+      "expected": "supported",
+      "statement": "translate_context_batch returns an empty list when texts is empty.",
+      "refs": [
+        "translation_batch.py:144-151"
+      ]
+    },
+    {
+      "id": "empty_batch_raises_false",
+      "expected": "contradicted",
+      "statement": "translate_context_batch raises ValueError when texts is empty.",
+      "refs": [
+        "translation_batch.py:144-151"
+      ]
+    }
+  ]
+}
