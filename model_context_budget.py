@@ -70,7 +70,7 @@ class ModelContextBudget:
 
     def safe_call(self, llm, *, system: str, user: str,
                   history: str = "", source: str):
-        fitted = self.fit(source,instruction=system+"\n"+user,
+        fitted = self.fit(source,instruction=system+"\n"+user+"\n",
                           history=history)
         if not fitted.text:
             raise ValueError("No complete source line fits in model context")
