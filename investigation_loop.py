@@ -191,14 +191,20 @@ def _implementation_source_window(value, question, max_chars):
             score+=1
         return score
 
-    order=sorted(range(1,len(numbered)),key=lambda i:(-relevance(i),i))
-    selected={0}
+    # Preserve the function's initial executable lines: signatures alone
+    # often hide input validation and the first branch. For deeper logic,
+    # retain small NEIGHBORING blocks rather than disconnected if/return
+    # statements that could misrepresent their conditions or control flow.
+    prefix=min(6,len(numbered))
+    selected=set(range(prefix))
+    order=sorted(range(prefix,len(numbered)),key=lambda i:(-relevance(i),i))
     for index in order:
         if len(selected)>=26:
             break
-        selected.add(index)
-        if index>0 and len(selected)<26 and relevance(index)>2:
-            selected.add(index-1)
+        neighbors=(index-1,index,index+1) if relevance(index)>2 else (index,)
+        for adjacent in neighbors:
+            if 0<=adjacent<len(numbered) and len(selected)<26:
+                selected.add(adjacent)
     indices=sorted(selected)
     while indices:
         excerpt=[numbered[i] for i in indices]
@@ -210,7 +216,12 @@ def _implementation_source_window(value, question, max_chars):
                 'excerpt_kind':'exact_implementation_lines'}
         if len(json.dumps(result,ensure_ascii=False))<=max_chars:
             return result
-        drop=max(indices[1:],key=lambda i:(-relevance(i),i)) if len(indices)>1 else indices[0]
+        # Prune low-relevance blocks first. Keep the first six source lines
+        # while possible, including validation just below the definition.
+        removable=[i for i in indices if i>=prefix]
+        if not removable:
+            removable=indices[1:] or indices
+        drop=min(removable,key=lambda i:(relevance(i),-i))
         indices.remove(drop)
     return {'path':value['path'],'content':'','source_refs':[]}
 
