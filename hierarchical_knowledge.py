@@ -63,7 +63,8 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                         summary_chars: int = 3000,
                         llm=None,
                         context_budget: ModelContextBudget | None = None,
-                        max_llm_calls: int = 0) -> dict:
+                        max_llm_calls: int = 0,
+                        paths: list[str] | None = None) -> dict:
     if (not isinstance(revision,str) or not revision.strip()
             or len(revision)>80 or not revision.replace("_","").replace("-","").isalnum()):
         raise ValueError("Invalid summary revision")
@@ -80,7 +81,16 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         if not con.execute(
                 "SELECT 1 FROM source_snapshots WHERE id=?",(snapshot_id,)).fetchone():
             raise ValueError("Unknown source snapshot")
-    files=[row[0] for row in snapshot_rows]
+    all_files=[row[0] for row in snapshot_rows]
+    if paths is not None:
+        if (not isinstance(paths,list) or not paths
+                or any(not isinstance(path,str) for path in paths)
+                or not set(paths).issubset(all_files)):
+            raise ValueError("Selected paths must exist in the source snapshot")
+        files=sorted(set(paths))
+    else:
+        files=all_files
+    partial=bool(paths is not None and len(files)!=len(all_files))
     # Validate max_nodes before writing to avoid partially populated tree.
     partitioned={}
     grouped={}
@@ -117,7 +127,8 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
             raise ValueError("A partial tree revision exists; choose a new revision or repair it")
         return {"snapshot_id":snapshot_id,"revision":revision,
                 "source_files":len(files),"source_segments":sum(len(x) for x in partitioned.values()),
-                "nodes_total":expected,"source_coverage":"full-within-snapshot",
+                "nodes_total":expected,"source_coverage":"partial-selected-files" if partial else "full-within-snapshot",
+                "total_snapshot_files":len(all_files),
                 "summary_mode":"reused-existing-revision",
                 "nodes_created":0,"nodes_reused":existing_nodes,"llm_calls":0,
                 "llm_summaries":0}
