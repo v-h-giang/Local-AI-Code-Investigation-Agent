@@ -1,0 +1,36 @@
+name: Full offline regression knowledge branch
+
+on:
+  push:
+    branches: [feature/repository-knowledge-versioning]
+    paths:
+      - 'source_partitions.py'
+      - 'source_versions.py'
+      - 'hierarchical_knowledge.py'
+      - 'model_context_budget.py'
+      - 'historical_feedback.py'
+      - 'knowledge_investigation.py'
+      - 'knowledge_cli.py'
+      - 'version_citation_guard.py'
+      - 'investigation_loop.py'
+      - 'investigation_report.py'
+      - 'agent.py'
+      - 'evidence_acquisition.py'
+      - 'semantic_agent.py'
+      - 'tests/**'
+      - '.github/workflows/full-regression-knowledge.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit regression (all tests, no Ollama)
+        run: python -m unittest discover -s tests -v
