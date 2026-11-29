@@ -20,7 +20,7 @@ import time
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 
-from agent_core import DEFAULT_OLLAMA_MODEL
+from agent_core import DEFAULT_OLLAMA_MODEL, validate_reasoning_model
 from codebase import Repo
 from code_intelligence import build_intelligence, investigate
 from hierarchical_knowledge import build_snapshot_tree
@@ -31,6 +31,7 @@ from model_context_budget import ModelContextBudget
 from ollama_observability import MeasuredOllama, MemorySampler
 from semantic_citation_review import review_claims
 from source_versions import SourceVersionStore
+from system_memory import RamMonitor, print_ram_status
 from benchmark.document_translation_baseline import DEFAULT_CASES, _read_cases, _gold_spans
 
 PINNED_B="fd69c593f0e3c626917e85119379c9cb9ec53b68"
@@ -100,6 +101,7 @@ def run_benchmark(project: Path, history_db: Path, output: Path,
                   ollama=None, cases_path: Path = DEFAULT_CASES,
                   semantic_cases_path: Path = DEFAULT_SEMANTIC_CASES,
                   semantic_cases_limit: int = 8) -> dict:
+    model_name = validate_reasoning_model(model_name)
     if not 1<=questions_limit<=8 or not 1<=max_steps<=5 or not 0<=semantic_cases_limit<=16:
         raise ValueError("Invalid question/tool limits")
     if not 1<=summary_calls<=20 or not 0<=refresh_calls<=20:
@@ -147,8 +149,9 @@ def run_benchmark(project: Path, history_db: Path, output: Path,
     report_path=output/("ollama_e2e_"+revision+".json")
     started=time.perf_counter()
     monitor=MemorySampler()
+    print_ram_status(model=model_name)
     try:
-        with monitor:
+        with monitor, RamMonitor(model=model_name):
             if ollama is None:
                 report["phases"]["preflight"]=_phase(model,lambda: model.probe())
             # Historical summary A is generated from immutable A, not B.
