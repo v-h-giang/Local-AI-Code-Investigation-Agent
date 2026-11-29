@@ -6,6 +6,7 @@ Missing optional global knowledge degrades retrieval hints, not source analysis.
 """
 from __future__ import annotations
 import json
+import os
 import sqlite3
 from collections import Counter
 from contextlib import closing
@@ -44,6 +45,14 @@ def prepare_source_context(repo, out, *, verbose=True):
             print("[Source context] Knowledge base unavailable; continuing with source index.",flush=True)
 
     index=build_intelligence(repo,destination,verbose=verbose)
+    # Optional T1 history archive. Disabled by default until the new
+    # knowledge pipeline passes regression; never silently accept stale data.
+    version_history=None
+    if os.environ.get('LOCAL_CODE_AGENT_VERSIONED_INTELLIGENCE','0')=='1':
+        from versioned_intelligence import archive_intelligence
+        db_override=os.environ.get('LOCAL_CODE_AGENT_VERSION_DB') or None
+        version_history=archive_intelligence(
+            repo,index['index'],version_db=db_override)
     with closing(sqlite3.connect(index["index"])) as conn:
         profile_rows=technology_overview(conn,limit=500)
         languages=Counter()
@@ -70,6 +79,8 @@ def prepare_source_context(repo, out, *, verbose=True):
             "note":"Detected from source file types; not proof of runtime use or full AST support.",
         },
     }
+    if version_history is not None:
+        summary['version_history']=version_history
     state_file=destination/"middle-files"/"source_context.json"
     state_file.parent.mkdir(parents=True,exist_ok=True)
     state_file.write_text(json.dumps(summary,ensure_ascii=False,indent=2)+"\n",
