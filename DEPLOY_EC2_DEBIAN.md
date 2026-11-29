@@ -63,8 +63,8 @@ Sources:
 curl -fsSL https://ollama.com/install.sh | sh
 sudo systemctl enable --now ollama
 ollama --version
-ollama pull qwen3:8b
-ollama run qwen3:8b "Respond briefly to this test"
+ollama pull nemotron-3.5-bolt:e4b
+ollama run nemotron-3.5-bolt:e4b "Respond briefly to this test"
 ollama ps
 nvidia-smi
 \`\`\`
@@ -130,3 +130,6 @@ Sources:
 - https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-quotas.html
 - https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-store-lifetime.html
 - https://compute.info/vm/aws/g6-xlarge/
+
+
+**Low-memory note:** The default Nemotron E4B model may need more than 5 GiB free physical RAM. The agent warns below that threshold every 30 seconds while running (throttled repeated notifications); use `--model qwen3:4b` if installed and memory-constrained. This is advisory, not automatic swapping of models.
