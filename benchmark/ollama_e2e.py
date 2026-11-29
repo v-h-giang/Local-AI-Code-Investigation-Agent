@@ -71,6 +71,17 @@ def _gold_hits(result, spans):
                for path,lo,hi in spans)
 
 
+def _answer_source_refs(answer, observed_refs):
+    """Citations literally present in the final answer AND previously observed.
+
+    This differs from the full retrieval-stage source_citations set.
+    """
+    mentioned=set(re.findall(
+        r'(?<!\w)([A-Za-z0-9_./-]+\.[A-Za-z0-9]+:[0-9]+)\b',
+        answer or ''))
+    return sorted(mentioned.intersection(observed_refs))
+
+
 def _declaration_claims(repo, spans, *, limit=2):
     """Small manually interpretable semantic judge controls on real source."""
     rows=[]
@@ -188,6 +199,8 @@ def run_benchmark(project: Path, history_db: Path, output: Path,
                                 review_rounds=0))
                 raw=one.pop("result")
                 # Retain source citations and ground truth retrieval counts.
+                final_refs=_answer_source_refs(
+                    raw.get("answer"),raw.get("source_citations",[]))
                 one.update(case_id=case["id"],question=question,
                            answer=raw.get("answer"),
                            answer_status=raw.get("answer_status"),
@@ -198,7 +211,10 @@ def run_benchmark(project: Path, history_db: Path, output: Path,
                                for row in raw.get("steps",[])),
                            source_citations=raw.get("source_citations",[]),
                            gold_spans=len(gold[case["id"]]),
-                           cited_gold_spans=_gold_hits(raw,gold[case["id"]]))
+                           cited_gold_spans=_gold_hits(raw,gold[case["id"]]),
+                           answer_source_citations=final_refs,
+                           answer_cited_gold_spans=_gold_hits(
+                               {"source_citations":final_refs},gold[case["id"]]))
                 one["citation_review"]=_phase(model,lambda:
                     review_claims(repo,current,answer=raw.get("answer") or "",
                                   llm=model,version_db=store.db_path,
