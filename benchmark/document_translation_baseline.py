@@ -162,6 +162,13 @@ def baseline(project: Path, cases_path: Path, out: Path, *,
         gold_files = {path for path, _, _ in target_spans}
         summary_rows.append({
             "id": case["id"], "question": question,
+            # Preserve ranked candidates and actual selected source evidence.
+            # Gold annotations stay separate and are applied only for scoring.
+            "candidate_paths_ranked": [c["path"] for c in candidates],
+            "fts_evidence_ranked": [
+                {"path": r["path"], "line": r["line"], "excerpt": r["excerpt"]}
+                for r in indexed],
+            "packed_source_excerpts": list(packed["source_excerpts"]),
             "gold": [{"path":p,"start_line":lo,"end_line":hi} for p,lo,hi in target_spans],
             "candidate_files": len(candidate_paths),
             "candidate_file_hits": len(gold_files & candidate_paths),
