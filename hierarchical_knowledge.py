@@ -175,9 +175,15 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         rendered=[]
         for part in parts:
             title=f"{path}:{part.start_line}-{part.end_line}"
+            declaration=next(
+                (line.strip()[:160] for line in part.source_text.splitlines()
+                 if any(term in line.lower()
+                        for term in ("def ","subroutine ","function ","class ",
+                                     "module ","program "))),"")
             deterministic=("Source segment "+title+
                            (" | Symbols: "+", ".join(part.symbol_hints[:6])
-                            if part.symbol_hints else ""))
+                            if part.symbol_hints else "")+
+                           (" | Source declaration: "+declaration if declaration else ""))
             evidence=[{"path":path,"start_line":part.start_line,"end_line":part.end_line}]
             summary,tier=try_llm(part.numbered_text,title,
                                   deterministic[:summary_chars])
@@ -303,6 +309,8 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                 (snapshot_id,revision_key,signature,len(specs)))
     return {"snapshot_id":snapshot_id,"revision":revision,
             "source_files":len(files),"source_segments":sum(len(x) for x in partitioned.values()),
-            "nodes_total":len(specs),"source_coverage":"full-within-snapshot",
+            "nodes_total":len(specs),
+            "source_coverage":"partial-selected-files" if partial else "full-within-snapshot",
+            "total_snapshot_files":len(all_files),
             "summary_mode":"LLM-T3-with-source-boundaries" if llm else "deterministic-T1",
             **counter}
