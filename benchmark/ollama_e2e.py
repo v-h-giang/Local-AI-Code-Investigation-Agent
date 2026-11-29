@@ -72,14 +72,26 @@ def _gold_hits(result, spans):
 
 
 def _answer_source_refs(answer, observed_refs):
-    """Citations literally present in the final answer AND previously observed.
+    """Collect observed source lines explicitly cited in the final answer.
 
-    This differs from the full retrieval-stage source_citations set.
+    An answer citation with a line range includes every observed line inside
+    that range. Reject malformed or oversized ranges; never infer citations
+    for lines absent from the tool observations.
     """
-    mentioned=set(re.findall(
-        r'(?<!\w)([A-Za-z0-9_./-]+\.[A-Za-z0-9]+:[0-9]+)\b',
-        answer or ''))
-    return sorted(mentioned.intersection(observed_refs))
+    observed=set(observed_refs)
+    cited=set()
+    pattern=r'(?<![\w/])([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):([0-9]+)(?:-([0-9]+))?(?![0-9-])'
+    for match in re.finditer(pattern,answer or ''):
+        path=match.group(1)
+        lo=int(match.group(2))
+        hi=int(match.group(3)) if match.group(3) else lo
+        if not 1 <= lo <= hi or hi-lo >= 100:
+            continue
+        for line in range(lo,hi+1):
+            ref=f'{path}:{line}'
+            if ref in observed:
+                cited.add(ref)
+    return sorted(cited)
 
 
 def _declaration_claims(repo, spans, *, limit=2):
