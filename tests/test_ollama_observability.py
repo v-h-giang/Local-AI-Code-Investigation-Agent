@@ -46,7 +46,7 @@ class OllamaObservabilityTests(unittest.TestCase):
         self.assertIn("minimum_mem_available_mib",data)
 
     def test_benchmark_inherits_exact_app_reasoning_model(self):
-        self.assertEqual("qwen3:8b", DEFAULT_OLLAMA_MODEL)
+        self.assertEqual("nemotron-3.5-bolt:e4b", DEFAULT_OLLAMA_MODEL)
         self.assertEqual(DEFAULT_OLLAMA_MODEL,Ollama().model)
         self.assertEqual(DEFAULT_OLLAMA_MODEL,MeasuredOllama().model)
         self.assertEqual(DEFAULT_OLLAMA_MODEL,
