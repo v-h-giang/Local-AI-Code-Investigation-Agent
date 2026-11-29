@@ -156,7 +156,7 @@ def _implicit_implementation_action(repo, question, candidates):
     words in BOTH the question and indexed symbol; never use benchmark labels.
     The selected definition is verified against actual source before reading.
     """
-    if not re.match(r'^\\s*how\\b', question, re.I):
+    if not re.match(r'^\s*how\b', question, re.I):
         return None
     words=set(re.findall(r'[a-z][a-z0-9]*',question.lower()))
     words -= {'how','are','does','do','the','in','on','from','with','and',
@@ -189,7 +189,7 @@ def _implicit_implementation_action(repo, question, candidates):
         for row in definitions:
             name=row['name']
             tokens=set(re.findall(r'[a-z]+|[0-9]+',re.sub(
-                r'([a-z])([A-Z])',r'\\1_\\2',name).lower()))
+                r'([a-z])([A-Z])',r'\1_\2',name).lower()))
             hits=words & tokens
             # A single generic word does not establish an implementation.
             if len(hits)<2:
@@ -199,7 +199,7 @@ def _implicit_implementation_action(repo, question, candidates):
             if action is None:
                 continue
             definition=repo.read_file(row['path'],row['line'],row['line'])
-            if not re.search(r'\\b'+re.escape(name)+r'\\s*\\(',definition):
+            if not re.search(r'\b'+re.escape(name)+r'\s*\(',definition):
                 continue
             ranked.append((len(hits),action))
         if not ranked:
