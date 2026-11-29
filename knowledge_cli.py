@@ -22,7 +22,9 @@ def main(argv=None):
     p.add_argument("--project",required=True)
     p.add_argument("--history-db",default=None)
     sub=p.add_subparsers(dest="command",required=True)
-    sub.add_parser("capture")
+    capture=sub.add_parser("capture")
+    capture.add_argument("--include-large",action="store_true",
+                         help="Opt-in source files >1 MB (bounded to 32 MB each)")
     build=sub.add_parser("tree-build")
     build.add_argument("--snapshot-id",type=int,required=True)
     build.add_argument("--revision",default="deterministic-v1")
@@ -52,7 +54,7 @@ def main(argv=None):
     repo=Repo(a.project)
     store=SourceVersionStore(repo,a.history_db)
     if a.command=="capture":
-        sid=store.capture()
+        sid=store.capture(include_large=a.include_large)
         result={"snapshot_id":sid,"baseline_id":store.baseline_id(),
                 "snapshots":store.snapshots()}
     elif a.command=="tree-build":
