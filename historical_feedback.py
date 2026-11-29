@@ -155,6 +155,67 @@ class HistoricalFeedback:
                 "unchanged":unchanged,"unresolved":pending,
                 "semantic_verification":False}
 
+    def trace(self, conflict_id: str) -> dict:
+        """T3 -> T2 -> T1 -> T0 diagnostic trail, without asserting semantics."""
+        with closing(sqlite3.connect(self.db)) as con:
+            row=con.execute("""SELECT source_snapshot,target_snapshot,subject_type,
+                subject_id,issue,evidence_old,evidence_new,status
+                FROM investigation_conflicts WHERE conflict_id=?""",
+                (conflict_id,)).fetchone()
+            if row is None:
+                raise ValueError("Unknown conflict")
+            old,new,kind,subject,issue,old_json,new_json,status=row
+            if kind=="claim":
+                claim=con.execute("""SELECT c.claim_text FROM knowledge_claims AS c
+                    WHERE c.claim_id=?""",(subject,)).fetchone()
+                assertion=claim[0] if claim else ""
+            else:
+                node=con.execute("""SELECT summary FROM knowledge_tree_nodes
+                    WHERE node_id=?""",(subject,)).fetchone()
+                assertion=node[0] if node else ""
+            old_refs=json.loads(old_json)
+            paths={r.get("path") for r in old_refs if isinstance(r,dict)
+                   and isinstance(r.get("path"),str)}
+            has_relations=bool(con.execute("""SELECT 1 FROM sqlite_master
+                WHERE type='table' AND name='source_relation_entries'""").fetchone())
+            checks=[]
+            for path in sorted(paths):
+                tier1={}
+                tier2={}
+                tier0={}
+                for label,snapshot in (("historical_A",old),("current_B",new)):
+                    tier1[label]=[dict(zip(
+                        ("entry_id","name","kind","start_line","end_line"),row))
+                        for row in con.execute("""SELECT entry_id,name,kind,start_line,end_line
+                            FROM source_index_entries
+                            WHERE snapshot_id=? AND path=? ORDER BY start_line LIMIT 100""",
+                            (snapshot,path))]
+                    if has_relations:
+                        tier2[label]=[dict(zip(
+                            ("src","dst","kind","line","confidence"),row))
+                            for row in con.execute("""SELECT src,dst,kind,line,confidence
+                                FROM source_relation_entries WHERE snapshot_id=?
+                                AND path=? ORDER BY line LIMIT 100""",
+                                (snapshot,path))]
+                    else:
+                        tier2[label]=None
+                    try:
+                        raw=self.store.read_raw(snapshot,path)
+                    except (KeyError,ValueError):
+                        tier0[label]={"status":"source_missing"}
+                    else:
+                        tier0[label]={"status":"source_preserved",
+                                     "source_sha256":hashlib.sha256(raw).hexdigest(),
+                                     "bytes":len(raw)}
+                checks.append({"path":path,"T2_candidate_graph":tier2,
+                               "T1_deterministic_index":tier1,
+                               "T0_exact_source":tier0})
+        return {"conflict_id":conflict_id,"status":status,"issue":issue,
+                "T3_historical_assertion":assertion,"T3_origin_snapshot":old,
+                "target_snapshot":new,"trace":checks,
+                "semantic_entailment_verified":False,
+                "note":"Graph T2 is heuristic. T1/T0 describe source, not runtime correctness."}
+
     def decide(self, conflict_id: str, status: str, rationale: str):
         if (status not in ("acknowledged","resolved","dismissed")
                 or not isinstance(rationale,str) or not rationale.strip()):
