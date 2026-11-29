@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 from codebase import Repo
-from agent_core import Investigator, Ollama, OllamaError
+from agent_core import DEFAULT_OLLAMA_MODEL, Investigator, Ollama, OllamaError
 from exporter import export_design, export_static
 from overview import export_overview
 from system_memory import print_ram_status
@@ -14,7 +14,7 @@ from system_memory import print_ram_status
 def main(argv=None):
     p = argparse.ArgumentParser(description='Read-only local AI investigation of Java / SQL / Adobe AIR source')
     p.add_argument('--project', required=True, help='Local source project directory')
-    p.add_argument('--model', default='qwen3:8b', help='Ollama local model tag (default qwen3:8b)')
+    p.add_argument('--model', default=DEFAULT_OLLAMA_MODEL, help='Ollama local model tag (default '+DEFAULT_OLLAMA_MODEL+')')
     p.add_argument('--host', default='http://127.0.0.1:11434', help='Loopback Ollama endpoint')
     p.add_argument('--num-ctx', type=int, default=2048, help='Ollama context tokens (default 2048, suitable for limited RAM)')
     p.add_argument('--timeout', type=int, default=240, help='HTTP response timeout in seconds (default 240)')
