@@ -83,16 +83,31 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
     files=[row[0] for row in snapshot_rows]
     # Validate max_nodes before writing to avoid partially populated tree.
     partitioned={}
-    for path in files:
-        partitioned[path]=partition_snapshot(store,snapshot_id,path,max_lines=max_lines)
+    grouped={}
+    with closing(sqlite3.connect(store.db_path)) as symbols_db:
+        for path in files:
+            partitioned[path]=partition_snapshot(store,snapshot_id,path,max_lines=max_lines)
+            grouped[path]=[
+                {"entry_id":entry,"kind":kind,"name":name,
+                 "start_line":lo,"end_line":hi}
+                for entry,kind,name,lo,hi in symbols_db.execute(
+                    """SELECT entry_id,kind,name,start_line,end_line
+                    FROM source_index_entries
+                    WHERE snapshot_id=? AND path=? ORDER BY start_line,end_line""",
+                    (snapshot_id,path))
+                if kind in ("function","method","subroutine","class","program","interface")
+                and partitioned[path]]
     modules=sorted({str(Path(path).parent).replace("\\","/") for path in files})
-    total_nodes=1+len(modules)+len(files)+sum(len(x) for x in partitioned.values())
+    total_nodes=(1+len(modules)+len(files)
+                 +sum(len(x) for x in partitioned.values())
+                 +sum(len(x) for x in grouped.values()))
     if total_nodes>max_nodes:
         raise ValueError("Tree exceeds max_nodes; nothing was written")
     revision_key=_safe_id(revision)
     prefix=f"k:{snapshot_id}:{revision_key}:"
-    expected=1+len(modules)+sum(bool(x) for x in partitioned.values())+sum(
-        len(x) for x in partitioned.values())
+    expected=(1+len(modules)+sum(bool(x) for x in partitioned.values())
+              +sum(len(x) for x in partitioned.values())
+              +sum(len(x) for x in grouped.values()))
     with closing(sqlite3.connect(store.db_path)) as existing_db:
         existing_nodes=existing_db.execute(
             "SELECT count(*) FROM knowledge_tree_nodes WHERE node_id LIKE ?",
@@ -120,6 +135,7 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
             return fallback,"T1"
     summaries={}
     file_tiers={}
+    group_summaries={}
     segments={}
     for path in files:
         parts=partitioned[path]
@@ -134,12 +150,30 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                                   deterministic[:summary_chars])
             rendered.append((part,summary,tier,evidence))
         segments[path]=rendered
+        groups=[]
+        for group in grouped[path]:
+            lo,hi=group["start_line"],group["end_line"]
+            contained=[(p,summary) for p,summary,_,_ in rendered
+                       if lo<=p.start_line and p.end_line<=hi]
+            group_input="\n".join(
+                f"{p.start_line}-{p.end_line}: {summary}" for p,summary in contained)
+            fallback=_excerpt(
+                f"{group['kind']} {group['name']} ({lo}-{hi})\n"+group_input,
+                summary_chars) or group["name"][:summary_chars]
+            group_summary,group_tier=try_llm(
+                group_input,f"{group['kind']} {group['name']}",fallback)
+            groups.append((group,group_summary,group_tier))
+        group_summaries[path]=groups
         child_summaries="\n".join(
             f"{part.start_line}-{part.end_line}: {summary}"
             for part,summary,_,_ in rendered)
+        # Include group summaries when present; still retain every leaf.
+        group_context="\n".join(f"{g['name']}: {summary}"
+                                for g,summary,_ in groups)
+        source_for_file=group_context+"\n"+child_summaries if groups else child_summaries
         fallback=_excerpt(child_summaries,summary_chars) or ("File "+path)[:summary_chars]
         summaries[path],file_tiers[path]=try_llm(
-            child_summaries,"file "+path,fallback)
+            source_for_file,"file "+path,fallback)
     module_summaries={}
     module_tiers={}
     module_evidence={}
@@ -191,12 +225,29 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                       "summary":summaries[path] or ("File "+path)[:summary_chars],
                       "parent_id":module_ids[module],"path":path,
                       "start_line":1,"end_line":len(lines),"evidence":evidence})
+        group_parents=[]
+        for group,group_summary,group_tier in group_summaries[path]:
+            group_id=prefix+"group:"+_safe_id(path+":"+group["entry_id"])
+            specs.append({
+                "node_id":group_id,"snapshot_id":snapshot_id,
+                "node_kind":group["kind"],"trust_tier":group_tier,
+                "status":"source_bound","summary":group_summary,
+                "parent_id":file_id,"path":path,
+                "start_line":group["start_line"],"end_line":group["end_line"],
+                "evidence":[{"path":path,"start_line":group["start_line"],
+                             "end_line":group["end_line"],
+                             "index_entry_id":group["entry_id"]}]})
+            group_parents.append((group_id,group["start_line"],group["end_line"]))
         for part,summary,tier,refs in segments[path]:
+            containing=sorted(
+                ((hi-lo,group_id) for group_id,lo,hi in group_parents
+                 if lo<=part.start_line and part.end_line<=hi))
+            parent_id=containing[0][1] if containing else file_id
             specs.append({"node_id":prefix+"segment:"+_safe_id(
                             f"{path}:{part.start_line}:{part.end_line}"),
                           "snapshot_id":snapshot_id,"node_kind":"segment",
                           "trust_tier":tier,"status":"source_bound",
-                          "summary":summary,"parent_id":file_id,"path":path,
+                          "summary":summary,"parent_id":parent_id,"path":path,
                           "start_line":part.start_line,"end_line":part.end_line,
                           "evidence":refs})
     # All parents are inserted before children; replay reuses identical nodes.
