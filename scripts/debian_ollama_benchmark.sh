@@ -15,7 +15,6 @@ if [ -z "$CODEBASE" ] || [ -z "$HISTORY" ]; then
   echo "Export CODEBASE and HISTORY to the real Debian paths first." >&2
   exit 2
 fi
-[ -n "$MODEL" ] || MODEL="qwen3:0.6b"
 [ -n "$NUM_CTX" ] || NUM_CTX="2048"
 [ -n "$MAX_CALLS" ] || MAX_CALLS="36"
 [ -n "$QUESTIONS_LIMIT" ] || QUESTIONS_LIMIT="2"
@@ -42,11 +41,37 @@ if ! curl -fsS --max-time 6 http://127.0.0.1:11434/api/tags >/dev/null; then
   echo "Ollama local server at 127.0.0.1:11434 is not responding." >&2
   exit 2
 fi
-if ! ollama list | awk 'NR>1 {print $1}' | grep -Fx "$MODEL" >/dev/null; then
-  echo "Requested model is not installed: $MODEL" >&2
-  echo "Run: ollama pull $MODEL" >&2
+# Prefer the application's real configured model when present on Debian.
+# Do not assume a model installed on the Windows machine exists on Debian.
+INSTALLED_MODELS="$(ollama list | awk 'NR>1 {print $1}')"
+APP_DEFAULT_MODEL="$(cd "$AGENT_DIR" && python3 -c 'from agent_core import DEFAULT_OLLAMA_MODEL; print(DEFAULT_OLLAMA_MODEL)')"
+if [ -z "$MODEL" ]; then
+  if printf '%s\n' "$INSTALLED_MODELS" | grep -Fx "$APP_DEFAULT_MODEL" >/dev/null; then
+    MODEL="$APP_DEFAULT_MODEL"
+  else
+    # Avoid inadvertently choosing an embedding-only/reranking model.
+    CANDIDATES="$(printf '%s\n' "$INSTALLED_MODELS" | grep -Eiv '(^$|embed|nomic|bge|mxbai|snowflake|all-minilm|rerank|jina|gte|e5-)' || true)"
+    COUNT="$(printf '%s\n' "$CANDIDATES" | sed '/^$/d' | wc -l)"
+    if [ "$COUNT" -eq 1 ]; then
+      MODEL="$CANDIDATES"
+      echo "Using the only available generation-model candidate: $MODEL"
+    else
+      echo "Application default $APP_DEFAULT_MODEL is not installed on this Debian host." >&2
+      echo "Installed models:" >&2
+      ollama list >&2
+      echo "Set an already installed generation model: export MODEL='exact-tag-from-ollama-list'" >&2
+      echo "Then rerun this script; no additional model download is required." >&2
+      exit 2
+    fi
+  fi
+fi
+if ! printf '%s\n' "$INSTALLED_MODELS" | grep -Fx "$MODEL" >/dev/null; then
+  echo "Selected model '$MODEL' is not installed on this Debian host." >&2
+  echo "Use 'ollama list', then: export MODEL='your-installed-generation-model'" >&2
   exit 2
 fi
+echo "Agent configured default: $APP_DEFAULT_MODEL"
+echo "Benchmark model selected: $MODEL"
 
 cd "$AGENT_DIR"
 python3 - "$CODEBASE" "$HISTORY" <<'PY'
