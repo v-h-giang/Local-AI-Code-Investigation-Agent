@@ -37,7 +37,7 @@ class RepositoryKnowledgeTreeTests(unittest.TestCase):
                      'index_entry_id':'symbol-check'}]
         self.tree.add_node(node_id='s1:check',snapshot_id=self.first,
                            parent_id='s1:root',node_kind='function',
-                           trust_tier='T3',status='verified',
+                           trust_tier='T3',status='source_bound',
                            summary='Checks a condition',path='logic.f90',
                            start_line=3,end_line=5,evidence=evidence)
         children = self.tree.children('s1:root')
@@ -45,7 +45,7 @@ class RepositoryKnowledgeTreeTests(unittest.TestCase):
         self.assertEqual(evidence,self.tree.source_refs('s1:check'))
         self.tree.add_claim(claim_id='claim1',node_id='s1:check',
                             claim_text='The function prints checked',
-                            verification_status='verified',evidence=evidence)
+                            verification_status='source_bound',evidence=evidence)
         self.assertEqual(evidence,self.tree.claim_refs('claim1'))
         self.assertIn('print *, "checked"',self.store.read_lines(self.first,'logic.f90',4,4))
 
