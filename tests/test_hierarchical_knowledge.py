@@ -80,6 +80,38 @@ class HierarchyTests(unittest.TestCase):
         self.assertEqual(0,again["nodes_created"])
         self.assertEqual(result["nodes_total"],again["nodes_reused"])
 
+    def test_function_group_contains_source_segments(self):
+        build_snapshot_tree(self.repo,self.version,version_db=self.db,max_lines=8)
+        with closing(sqlite3.connect(self.db)) as con:
+            group=con.execute("""SELECT node_id FROM knowledge_tree_nodes
+                WHERE snapshot_id=? AND node_kind='subroutine'""",
+                (self.version,)).fetchone()
+            self.assertIsNotNone(group)
+            children=con.execute("""SELECT start_line,end_line FROM knowledge_tree_nodes
+                WHERE parent_id=? ORDER BY start_line""",(group[0],)).fetchall()
+        self.assertEqual([(3,10),(11,18),(19,26),(27,28)],children)
+
+    def test_llm_can_summarize_up_to_project_level_without_verification(self):
+        fake=FakeLLM()
+        budget=ModelContextBudget(num_ctx=2048,num_predict=128,safety_tokens=64,
+                                  token_counter=lambda t:len(t)//3)
+        result=build_snapshot_tree(self.repo,self.version,version_db=self.db,
+                                   revision="complete-bottom-up",max_lines=8,
+                                   llm=fake,context_budget=budget,max_llm_calls=12)
+        self.assertGreaterEqual(result["llm_summaries"],8)
+        self.assertLessEqual(result["llm_calls"],12)
+        with closing(sqlite3.connect(self.db)) as con:
+            rows=con.execute("""SELECT node_kind,trust_tier,status
+                FROM knowledge_tree_nodes WHERE snapshot_id=?
+                  AND node_kind IN ('project','module','file','subroutine')""",
+                (self.version,)).fetchall()
+        self.assertTrue(all(tier=="T3" and status=="source_bound"
+                            for _,tier,status in rows),rows)
+        self.assertEqual(0,build_snapshot_tree(
+            self.repo,self.version,version_db=self.db,revision="complete-bottom-up",
+            max_lines=8,llm=fake,context_budget=budget,
+            max_llm_calls=12)["llm_calls"])
+
     def test_new_source_version_preserves_old_tree(self):
         first=build_snapshot_tree(self.repo,self.version,version_db=self.db,max_lines=8)
         self.file.write_text("module changed\nend module\n",encoding="utf-8")
