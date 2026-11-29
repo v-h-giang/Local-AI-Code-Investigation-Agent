@@ -48,6 +48,11 @@ fi
 INSTALLED_MODELS="$(ollama list | awk 'NR>1 {print $1}')"
 APP_DEFAULT_MODEL="$(cd "$AGENT_DIR" && python3 -c 'from agent_core import DEFAULT_OLLAMA_MODEL; print(DEFAULT_OLLAMA_MODEL)')"
 BENCHMARK_PREFERRED_MODEL="nemotron-3.5-bolt:e4b"
+# An old user override must never silently re-enable retired Qwen 8B.
+if [ "${MODEL,,}" = "qwen3:8b" ]; then
+  echo "qwen3:8b is retired. Choose installed Nemotron or qwen3:4b." >&2
+  exit 2
+fi
 if [ -z "$MODEL" ]; then
   if printf '%s\n' "$INSTALLED_MODELS" | grep -Fx "$BENCHMARK_PREFERRED_MODEL" >/dev/null; then
     MODEL="$BENCHMARK_PREFERRED_MODEL"
@@ -57,7 +62,7 @@ if [ -z "$MODEL" ]; then
     echo "Nemotron unavailable on Debian; using installed app fallback: $MODEL"
   else
     # Avoid inadvertently choosing an embedding-only/reranking model.
-    CANDIDATES="$(printf '%s\n' "$INSTALLED_MODELS" | grep -Eiv '(^$|embed|nomic|bge|mxbai|snowflake|all-minilm|rerank|jina|gte|e5-)' || true)"
+    CANDIDATES="$(printf '%s\n' "$INSTALLED_MODELS" | grep -Eiv '(^$|^qwen3:8b$|embed|nomic|bge|mxbai|snowflake|all-minilm|rerank|jina|gte|e5-)' || true)"
     COUNT="$(printf '%s\n' "$CANDIDATES" | sed '/^$/d' | wc -l)"
     if [ "$COUNT" -eq 1 ]; then
       MODEL="$CANDIDATES"
