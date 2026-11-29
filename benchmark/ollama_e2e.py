@@ -149,7 +149,7 @@ def run_benchmark(project: Path, history_db: Path, output: Path,
     report_path=output/("ollama_e2e_"+revision+".json")
     started=time.perf_counter()
     monitor=MemorySampler()
-    print_ram_status(model=model_name)
+    print_ram_status(model=model_name, host=host)
     try:
         with monitor, RamMonitor(model=model_name):
             if ollama is None:
