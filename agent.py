@@ -307,6 +307,20 @@ def main(argv=None):
                                    review_rounds=a.review_rounds)
                 if isinstance(result,dict):
                     result['source_context']=source_context
+                    # Optional old-knowledge-vs-current-source review.
+                    # Historical A is never promoted to source evidence for B.
+                    import os
+                    if (os.environ.get('LOCAL_CODE_AGENT_KNOWLEDGE_FEEDBACK','0')=='1'
+                            and source_context
+                            and source_context.get('version_history')):
+                        from historical_feedback import HistoricalFeedback
+                        version_db=os.environ.get('LOCAL_CODE_AGENT_VERSION_DB') or None
+                        reviewer=HistoricalFeedback(repo,version_db)
+                        new_id=source_context['version_history']['snapshot_id']
+                        base_id=reviewer.store.baseline_id()
+                        if base_id is not None and base_id!=new_id:
+                            reviewer.compare(base_id,new_id)
+                        result['investigation_feedback']=reviewer.feedback(new_id)
                 from investigation_report import write_investigation
                 effective_status='insufficient-evidence' if result.get('answer_status')=='insufficient-evidence' else 'completed'
                 output=write_investigation(repo,a.out,result,question=a.question,status=effective_status,
