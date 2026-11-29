@@ -6,6 +6,7 @@
 - [2. Kiểm thử Debian](#2-kiểm-thử-debian)
 - [3. Những cờ opt-in](#3-những-cờ-opt-in)
 - [4. Giới hạn](#4-giới-hạn)
+- [5. Benchmark Ollama thật trên Debian](#5-benchmark-ollama-thật-trên-debian)
 
 ## 1. Kiến trúc
 
@@ -119,3 +120,91 @@ mặc định trước khi so được evidence citation thật với một benc
 - So sánh 1 vs 2 FTS windows trên 8 câu không phải phép thử P1.5 Dense.
 - Chưa có kết quả benchmark end-to-end về answer correctness, RAM/latency
   hoặc semantic citation entailment dùng LLM thật.
+
+## 5. Benchmark Ollama thật trên Debian
+
+Mục đích: kiểm thử cùng một pipeline trên **repository thật của người dùng**
+Local-Document-Translation-Agent ở commit B fd69c593f0e3 và history A/B đã
+được kiểm tra trước đó. Không dùng repository Click; không cần chuyển source
+code từ máy Windows sang Debian. Các lệnh chạy tại máy Debian của bạn:
+kết quả GitHub Actions không thay thế cho phép đo Ollama thật.
+
+### 5.1. Điều kiện và chạy một lần
+
+    cd ~/ai-agent/Local-AI-Code-Investigation-Agent
+    git fetch origin
+    git switch feature/repository-knowledge-versioning
+    git pull --ff-only origin feature/repository-knowledge-versioning
+
+    # Tìm đúng thư mục nguồn/history trong lần test A/B trước:
+    find "$HOME" -maxdepth 5 -type d -name Local-Document-Translation-Agent -print
+    find "$HOME" -maxdepth 5 -type f -name source-history.sqlite -print
+
+    # Thay bằng đúng đường dẫn được tìm ra (không tự đoán):
+    export CODEBASE="/your/path/Local-Document-Translation-Agent"
+    export HISTORY="/your/path/source-history.sqlite"
+
+    git -C "$CODEBASE" rev-parse HEAD
+    ollama list
+    curl -fsS http://127.0.0.1:11434/api/tags
+
+    # Nếu model chưa tồn tại: ollama pull qwen3:0.6b
+    export MODEL="qwen3:0.6b"
+    export NUM_CTX="2048"
+    export MAX_CALLS="36"
+    export QUESTIONS_LIMIT="2"
+    export OUT="$HOME/agent-ollama-e2e-results"
+
+    bash scripts/debian_ollama_benchmark.sh
+
+Bộ chạy sẽ kiểm tra có đủ snapshot A/B thật trong database, checkout sạch và
+đúng commit B, Ollama server/model đã sẵn sàng. Không tự sửa repository nguồn
+và không tự tải model. Nếu không có Ollama server thì phải khởi động dịch vụ
+đã cài trước; model phải xuất hiện trong ollama list. Không dùng CPU model
+8B khi ngân sách RAM của Debian không đủ.
+
+### 5.2. Đầu ra JSON và các chỉ số
+
+Bản báo cáo lưu tại OUT/ollama_e2e_REVISION.json, với các mục:
+
+- phases.historical_summary: gọi Ollama để tạo T3 từ source A trong history;
+  phân cấp source segment, file, module và project, có giới hạn lời gọi.
+- phases.incremental_refresh: so diff A/B, tạo cây mới cho những file thay
+  đổi, ghi hàng đợi rebuilt_pending_review, giữ nguyên source/summary A.
+- phases.investigations: điều tra source thật ở B; các file:line được đọc bởi
+  allowlisted source tools; có answer_status, citation/độ phủ gold source.
+- phases.investigations[].citation_review: kiểm tra ref đúng byte snapshot B,
+  sau đó local model đánh giá từng nhận định có được nguồn hỗ trợ không.
+- phases.semantic_controls: tám câu khẳng định/ phủ định có nhãn độc lập
+  đã đối chiếu bằng source ở B tại
+  benchmark/datasets/document_translation_semantic_claims.json. Đo tỉ lệ
+  đồng thuận với nhãn, không công bố đây là chuẩn xác ngữ nghĩa tuyệt đối.
+- usage.prompt_eval_tokens, usage.generated_tokens: số token thực mà
+  Ollama /api/chat trả về, không phải ước lượng độ dài xấp xỉ.
+- usage.calls_detail[].total_duration_seconds, load_duration_seconds,
+  prompt_eval_duration_seconds, eval_duration_seconds và wall_seconds.
+- memory.peak_python_rss_mib, peak_ollama_process_rss_sum_mib và
+  minimum_mem_available_mib: mẫu quan sát từ Linux /proc.
+  RSS cộng tiến trình có thể đếm trùng trang nhớ; lấy mẫu có thể bỏ sót peak.
+
+Benchmark có mã nguồn mở trong benchmark/ollama_e2e.py và các test sử dụng
+fake Ollama ở tests/test_ollama_e2e_offline.py, tests/test_semantic_citation_review.py,
+tests/test_incremental_knowledge_refresh.py và tests/test_ollama_observability.py.
+PASS CI các test này nghĩa là **harness hoạt động**, không phải đã gọi Ollama
+trên máy Debian.
+
+### 5.3. Diễn giải kết quả
+
+- model_review_supported / model_review_contradicted là đánh giá tạm thời
+  từ LLM. model_review_insufficient và invalid_judge_quote không được ép
+  thành kết luận xác minh. Không thay status verified trong Knowledge DB.
+- source_bound_only chỉ khẳng định citation thuộc phiên bản/source thực.
+- Nếu câu trả lời không có citation, nhận định đó là uncited_claim.
+- answer_correctness = null có nghĩa chưa có bộ chấm trả lời độc lập đầy đủ,
+  không phải lỗi bằng 0% hay đúng 100%.
+- Nếu bạn muốn giảm tải CPU, thử QUESTIONS_LIMIT=1, MAX_CALLS=20 và sau đó
+  chạy bộ đầy đủ riêng với cùng model/num_ctx cho kết quả có thể đối chiếu.
+- Giữ lại JSON của mỗi lần chạy, model version và commit chính xác; không
+  so sánh latency giữa các lần có cấu hình, cache hoặc tải model khác nhau.
+
+Tài liệu API Ollama: https://docs.ollama.com/api
