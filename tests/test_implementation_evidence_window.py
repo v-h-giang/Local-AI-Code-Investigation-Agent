@@ -114,5 +114,46 @@ class ImplementationSourceWindowTests(unittest.TestCase):
         self.assertIsNone(result)
 
 
+    def test_named_implementation_reads_uno_and_spreadsheet_definition(self):
+        from unittest.mock import patch
+        from investigation_loop import _named_implementation_action
+
+        examples = [
+            ("How does load_checkpoint restore LibreOffice checkpoint state?",
+             "load_checkpoint", "libreoffice_uno_worker.py", 318),
+            ("How does translate_spreadsheet choose and invoke the spreadsheet translation backend?",
+             "translate_spreadsheet", "spreadsheet_backend.py", 353),
+        ]
+        for question, name, path, line in examples:
+            with self.subTest(name=name):
+                class Repo:
+                    def read_file(self, actual_path, first, last):
+                        self_test.assertEqual((actual_path, first, last),(path,line,line))
+                        return f"{line} | def {name}(input):"
+                self_test=self
+                definitions={"definitions":[{"path":path,"line":line,"name":name,"kind":"function"}]}
+                with patch("code_intelligence.symbol_query", return_value=definitions):
+                    action=_named_implementation_action(Repo(),question)
+                self.assertIsNotNone(action)
+                self.assertEqual((action["path"],action["start_line"]),
+                                 (path,line))
+
+    def test_named_implementation_rejects_duplicate_definitions(self):
+        from unittest.mock import patch
+        from investigation_loop import _named_implementation_action
+
+        class Repo:
+            def read_file(self, path, first, last):
+                return f"{first} | def load_checkpoint(data):"
+        definitions={"definitions":[
+            {"path":"one.py","line":10,"name":"load_checkpoint","kind":"function"},
+            {"path":"two.py","line":20,"name":"load_checkpoint","kind":"function"},
+        ]}
+        with patch("code_intelligence.symbol_query", return_value=definitions):
+            action=_named_implementation_action(
+                Repo(),"How does load_checkpoint restore state?")
+        self.assertIsNone(action)
+
+
 if __name__ == "__main__":
     unittest.main()
