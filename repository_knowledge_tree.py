@@ -1,0 +1,170 @@
+"""Version-bound repository knowledge tree and claim provenance (opt-in).
+
+This module stores T0/T1/T2/T3 metadata without equating an LLM summary
+with source truth. Every node is bound to exactly one immutable source snapshot;
+verified AI claims require real source evidence recorded for the same snapshot.
+No model calls, no writes to the global knowledge base, no default agent hooks.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+from typing import Any
+
+from codebase import Repo
+from source_versions import SourceVersionStore, _decode
+
+
+TIERS = frozenset(('T0', 'T1', 'T2', 'T3'))
+STATES = frozenset(('pending', 'verified', 'disputed', 'stale'))
+
+
+class RepositoryKnowledgeTree:
+    def __init__(self, repo: Repo, version_db: str | Path | None = None):
+        self.store = SourceVersionStore(repo, version_db)
+        self.path = self.store.db_path
+        with closing(sqlite3.connect(self.path)) as con:
+            con.execute('PRAGMA foreign_keys=ON')
+            con.executescript('''
+                CREATE TABLE IF NOT EXISTS knowledge_tree_nodes (
+                    node_id TEXT PRIMARY KEY,
+                    snapshot_id INTEGER NOT NULL REFERENCES source_snapshots(id),
+                    parent_id TEXT REFERENCES knowledge_tree_nodes(node_id),
+                    node_kind TEXT NOT NULL,
+                    trust_tier TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    path TEXT, start_line INTEGER, end_line INTEGER);
+                CREATE INDEX IF NOT EXISTS knowledge_tree_parent_idx
+                    ON knowledge_tree_nodes(snapshot_id,parent_id);
+                CREATE TABLE IF NOT EXISTS knowledge_evidence (
+                    node_id TEXT NOT NULL REFERENCES knowledge_tree_nodes(node_id),
+                    path TEXT NOT NULL,
+                    start_line INTEGER NOT NULL, end_line INTEGER NOT NULL,
+                    index_entry_id TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY(node_id,path,start_line,end_line,index_entry_id));
+                CREATE TABLE IF NOT EXISTS knowledge_claims (
+                    claim_id TEXT PRIMARY KEY,
+                    node_id TEXT NOT NULL REFERENCES knowledge_tree_nodes(node_id),
+                    claim_text TEXT NOT NULL,
+                    verification_status TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS claim_evidence (
+                    claim_id TEXT NOT NULL REFERENCES knowledge_claims(claim_id),
+                    path TEXT NOT NULL, start_line INTEGER NOT NULL,
+                    end_line INTEGER NOT NULL, index_entry_id TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY(claim_id,path,start_line,end_line,index_entry_id));
+            ''')
+            con.commit()
+
+    def _check_range(self, con, snapshot_id: int, ev: dict[str, Any]) -> tuple:
+        path = ev.get('path')
+        start = ev.get('start_line')
+        end = ev.get('end_line')
+        entry = ev.get('index_entry_id', '')
+        if (not isinstance(path, str) or not path or
+                type(start) is not int or type(end) is not int or
+                start < 1 or end < start or
+                not isinstance(entry, str)):
+            raise ValueError('Invalid evidence coordinates')
+        raw = self.store.read_raw(snapshot_id, path)
+        if end > len(_decode(raw).splitlines()):
+            raise ValueError('Evidence range outside source version')
+        if entry:
+            row = con.execute('''SELECT start_line,end_line FROM source_index_entries
+                WHERE snapshot_id=? AND path=? AND entry_id=?''',
+                (snapshot_id, path, entry)).fetchone()
+            if row is None or not row[0] <= start <= end <= row[1]:
+                raise ValueError('Evidence does not belong to indexed source symbol')
+        return path, start, end, entry
+
+    def add_node(self, *, node_id: str, snapshot_id: int, node_kind: str,
+                 trust_tier: str, summary: str, parent_id: str | None = None,
+                 path: str | None = None, start_line: int | None = None,
+                 end_line: int | None = None, evidence: list[dict] | None = None,
+                 status: str = 'pending', max_summary_chars: int = 3000) -> None:
+        """Append a node; never silently replace an existing summary."""
+        if (not isinstance(node_id, str) or not node_id.strip()
+                or not isinstance(node_kind, str) or not node_kind.strip()
+                or trust_tier not in TIERS or status not in STATES
+                or not isinstance(summary, str) or not 0 <= len(summary) <= max_summary_chars
+                or type(snapshot_id) is not int or snapshot_id < 1):
+            raise ValueError('Invalid knowledge node')
+        evidence = evidence or []
+        if trust_tier == 'T3' and status == 'verified' and not evidence:
+            raise ValueError('Verified AI summary requires source evidence')
+        with closing(sqlite3.connect(self.path)) as con:
+            con.execute('PRAGMA foreign_keys=ON')
+            if not con.execute('SELECT 1 FROM source_snapshots WHERE id=?',
+                               (snapshot_id,)).fetchone():
+                raise ValueError('Unknown source version')
+            if parent_id is not None:
+                parent = con.execute('SELECT snapshot_id,path,start_line,end_line '
+                                     'FROM knowledge_tree_nodes WHERE node_id=?',
+                                     (parent_id,)).fetchone()
+                if parent is None or parent[0] != snapshot_id:
+                    raise ValueError('Parent must exist in the same source version')
+                if path is not None and parent[1] == path and parent[2] is not None:
+                    if start_line is None or end_line is None or not parent[2] <= start_line <= end_line <= parent[3]:
+                        raise ValueError('Child is outside parent source range')
+            if path is not None:
+                self._check_range(con, snapshot_id, {'path': path, 'start_line': start_line,
+                                                     'end_line': end_line})
+            elif start_line is not None or end_line is not None:
+                raise ValueError('Module/project nodes cannot have unscoped line ranges')
+            checked = [self._check_range(con, snapshot_id, ev) for ev in evidence]
+            if path is not None and any(ev[0] != path or ev[1] < start_line or ev[2] > end_line for ev in checked):
+                raise ValueError('Node evidence exceeds the node source range')
+            with con:
+                con.execute('''INSERT INTO knowledge_tree_nodes
+                    (node_id,snapshot_id,parent_id,node_kind,trust_tier,status,
+                    summary,path,start_line,end_line) VALUES (?,?,?,?,?,?,?,?,?,?)''',
+                    (node_id,snapshot_id,parent_id,node_kind,trust_tier,status,
+                     summary,path,start_line,end_line))
+                con.executemany('''INSERT INTO knowledge_evidence
+                    (node_id,path,start_line,end_line,index_entry_id)
+                    VALUES (?,?,?,?,?)''', [(node_id,*ev) for ev in checked])
+
+    def add_claim(self, *, claim_id: str, node_id: str, claim_text: str,
+                  verification_status: str = 'pending',
+                  evidence: list[dict] | None = None) -> None:
+        if (not isinstance(claim_id, str) or not claim_id.strip()
+                or not isinstance(claim_text, str) or not claim_text.strip()
+                or verification_status not in STATES):
+            raise ValueError('Invalid claim')
+        evidence = evidence or []
+        if verification_status == 'verified' and not evidence:
+            raise ValueError('Verified claim requires source evidence')
+        with closing(sqlite3.connect(self.path)) as con:
+            con.execute('PRAGMA foreign_keys=ON')
+            row = con.execute('SELECT snapshot_id FROM knowledge_tree_nodes WHERE node_id=?',
+                              (node_id,)).fetchone()
+            if row is None:
+                raise ValueError('Claim node is missing')
+            checked = [self._check_range(con, row[0], ev) for ev in evidence]
+            with con:
+                con.execute('INSERT INTO knowledge_claims VALUES (?,?,?,?)',
+                            (claim_id,node_id,claim_text,verification_status))
+                con.executemany('''INSERT INTO claim_evidence
+                    (claim_id,path,start_line,end_line,index_entry_id)
+                    VALUES (?,?,?,?,?)''', [(claim_id,*ev) for ev in checked])
+
+    def children(self, node_id: str) -> list[dict]:
+        with closing(sqlite3.connect(self.path)) as con:
+            con.row_factory = sqlite3.Row
+            return [dict(row) for row in con.execute('''SELECT * FROM knowledge_tree_nodes
+                WHERE parent_id=? ORDER BY path,start_line,node_id''', (node_id,))]
+
+    def source_refs(self, node_id: str) -> list[dict]:
+        with closing(sqlite3.connect(self.path)) as con:
+            con.row_factory = sqlite3.Row
+            return [dict(row) for row in con.execute('''SELECT path,start_line,end_line,index_entry_id
+                FROM knowledge_evidence WHERE node_id=? ORDER BY path,start_line''',
+                (node_id,))]
+
+    def claim_refs(self, claim_id: str) -> list[dict]:
+        with closing(sqlite3.connect(self.path)) as con:
+            con.row_factory = sqlite3.Row
+            return [dict(row) for row in con.execute('''SELECT path,start_line,end_line,index_entry_id
+                FROM claim_evidence WHERE claim_id=? ORDER BY path,start_line''',
+                (claim_id,))]
