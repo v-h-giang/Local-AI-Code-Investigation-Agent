@@ -35,9 +35,11 @@ jobs:
         run: python -m unittest tests.test_document_translation_baseline -v
       - name: Snapshot baseline with real repository and frozen source anchors
         run: python benchmark/document_translation_baseline.py --project .benchmark_target --out benchmark_results --budget 2400 --line-limit 20 --candidate-limit 8
+      - name: Compare true retained source evidence with one versus two same-file windows
+        run: python benchmark/multiwindow_pilot.py --project .benchmark_target --out benchmark_results --max-chars 3000
       - name: Persist machine-readable benchmark report
         uses: actions/upload-artifact@v4
         with:
           name: document-baseline-${{ matrix.source_commit }}
-          path: benchmark_results/document_translation_baseline_*.json
+          path: benchmark_results/*.json
           retention-days: 30
