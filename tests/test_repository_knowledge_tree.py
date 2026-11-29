@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from contextlib import closing
+import sqlite3
 import tempfile
 import unittest
 
@@ -102,6 +104,42 @@ class RepositoryKnowledgeTreeTests(unittest.TestCase):
                            trust_tier='T3',summary='z'*3001,path='logic.f90',
                            start_line=1,end_line=6,max_summary_chars=4096)
         self.assertEqual(0,len(self.tree.children('big')))
+
+
+    def test_search_is_bound_to_source_version(self):
+        self.tree.add_node(node_id='old:order',snapshot_id=self.first,node_kind='file',
+                           trust_tier='T3',summary='Order validation for READY status',
+                           path='logic.f90',start_line=1,end_line=6)
+        self.assertEqual(['old:order'],[n['node_id'] for n in
+                         self.tree.search_nodes(self.first,'validation')])
+        self.assertEqual('T3',self.tree.search_nodes(self.first,'READY')[0]['trust_tier'])
+        self.assertEqual([],self.tree.search_nodes(self.first,'nonexistent'))
+        self.assertEqual([],self.tree.search_nodes(self.first,''))
+        self.file.write_text('module changed\nend module changed\n',encoding='utf-8')
+        current=self.store.capture()
+        self.assertEqual([],self.tree.search_nodes(current,'validation'))
+        self.tree.add_node(node_id='new:order',snapshot_id=current,node_kind='file',
+                           trust_tier='T3',summary='Payment validation changed',
+                           path='logic.f90',start_line=1,end_line=2)
+        self.assertEqual(['new:order'],[n['node_id'] for n in
+                         self.tree.search_nodes(current,'validation')])
+        self.assertEqual(['old:order'],[n['node_id'] for n in
+                         self.tree.search_nodes(self.first,'validation')])
+
+    def test_search_rebuilds_missing_rows_and_treats_queries_as_text(self):
+        self.tree.add_node(node_id='search:root',snapshot_id=self.first,
+                           node_kind='module',trust_tier='T1',
+                           summary='Calculate a price for checkout')
+        with closing(sqlite3.connect(self.database)) as conn,conn:
+            conn.execute('DELETE FROM knowledge_tree_search')
+        restored=RepositoryKnowledgeTree(self.repo,self.database)
+        self.assertEqual(['search:root'],[x['node_id'] for x in
+                         restored.search_nodes(self.first,'checkout')])
+        # Source-search terms, not arbitrary FTS5 expressions.
+        self.assertIsInstance(restored.search_nodes(self.first,'" OR * ['),
+                              list)
+        self.assertEqual([],restored.search_nodes(self.first,'_*!'))
+
 
 
 if __name__ == '__main__':
