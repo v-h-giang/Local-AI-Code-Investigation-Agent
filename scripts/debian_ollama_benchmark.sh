@@ -41,13 +41,20 @@ if ! curl -fsS --max-time 6 http://127.0.0.1:11434/api/tags >/dev/null; then
   echo "Ollama local server at 127.0.0.1:11434 is not responding." >&2
   exit 2
 fi
-# Prefer the application's real configured model when present on Debian.
-# Do not assume a model installed on the Windows machine exists on Debian.
+# The app's static default can differ from the model actually used in
+# the latest retrieval benchmarks (Nemotron). Prefer an explicitly selected
+# MODEL, then an already installed Nemotron benchmark model.
+# Do not assume installed Windows models also exist on Debian.
 INSTALLED_MODELS="$(ollama list | awk 'NR>1 {print $1}')"
 APP_DEFAULT_MODEL="$(cd "$AGENT_DIR" && python3 -c 'from agent_core import DEFAULT_OLLAMA_MODEL; print(DEFAULT_OLLAMA_MODEL)')"
+BENCHMARK_PREFERRED_MODEL="nemotron-3.5-bolt:e4b"
 if [ -z "$MODEL" ]; then
-  if printf '%s\n' "$INSTALLED_MODELS" | grep -Fx "$APP_DEFAULT_MODEL" >/dev/null; then
+  if printf '%s\n' "$INSTALLED_MODELS" | grep -Fx "$BENCHMARK_PREFERRED_MODEL" >/dev/null; then
+    MODEL="$BENCHMARK_PREFERRED_MODEL"
+    echo "Using the installed Nemotron model from recent agent benchmarks: $MODEL"
+  elif printf '%s\n' "$INSTALLED_MODELS" | grep -Fx "$APP_DEFAULT_MODEL" >/dev/null; then
     MODEL="$APP_DEFAULT_MODEL"
+    echo "Nemotron unavailable on Debian; using installed app fallback: $MODEL"
   else
     # Avoid inadvertently choosing an embedding-only/reranking model.
     CANDIDATES="$(printf '%s\n' "$INSTALLED_MODELS" | grep -Eiv '(^$|embed|nomic|bge|mxbai|snowflake|all-minilm|rerank|jina|gte|e5-)' || true)"
