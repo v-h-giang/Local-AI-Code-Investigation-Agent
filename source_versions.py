@@ -196,16 +196,41 @@ class SourceVersionStore:
                 'unchanged': sorted(p for p in set(a)&set(b) if a[p] == b[p])}
 
     def record_index(self, snapshot_id: int, path: str, entries: list[dict]) -> None:
-        """Store deterministic entries only after checking their source ranges."""
+        """Record immutable deterministic T1 entries for an exact snapshot.
+
+        Repeating the same entry is safe; changing the stored kind/name/range
+        is rejected. This low-level API cannot overwrite the historical T1
+        index even when called outside the archive_intelligence() workflow.
+        """
         source_lines = _decode(self.read_raw(snapshot_id, path)).splitlines()
+        prepared = []
+        ids = set()
+        for entry in entries:
+            lo, hi = entry['start_line'], entry['end_line']
+            entry_id = entry['entry_id']
+            kind = entry['kind']
+            name = entry['name']
+            if (type(lo) is not int or type(hi) is not int
+                    or not 1 <= lo <= hi <= len(source_lines)):
+                raise ValueError('Index points outside source snapshot')
+            if (not isinstance(entry_id,str) or not entry_id
+                    or not isinstance(kind,str) or not kind
+                    or not isinstance(name,str) or not name
+                    or entry_id in ids):
+                raise ValueError('Invalid or duplicate source index entry')
+            ids.add(entry_id)
+            prepared.append((snapshot_id,path,entry_id,kind,name,lo,hi))
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute('PRAGMA foreign_keys=ON')
-            for entry in entries:
-                lo, hi = entry['start_line'], entry['end_line']
-                if not isinstance(lo, int) or not isinstance(hi, int) or not 1 <= lo <= hi <= len(source_lines):
-                    raise ValueError('Index points outside source snapshot')
-                conn.execute('''INSERT OR REPLACE INTO source_index_entries
-                    (snapshot_id,path,entry_id,kind,name,start_line,end_line)
-                    VALUES (?,?,?,?,?,?,?)''',
-                    (snapshot_id,path,entry['entry_id'],entry['kind'],entry['name'],lo,hi))
-            conn.commit()
+            with conn:
+                for row in prepared:
+                    existing = conn.execute("""SELECT kind,name,start_line,end_line
+                        FROM source_index_entries
+                        WHERE snapshot_id=? AND path=? AND entry_id=?""",
+                        row[:3]).fetchone()
+                    if existing is not None and existing != row[3:]:
+                        raise ValueError('Historical T1 source index entry is immutable')
+                    if existing is None:
+                        conn.execute("""INSERT INTO source_index_entries
+                            (snapshot_id,path,entry_id,kind,name,start_line,end_line)
+                            VALUES (?,?,?,?,?,?,?)""", row)
