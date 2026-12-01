@@ -400,6 +400,7 @@ def run_case(case, project, agent, run_dir, args):
     folder.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, str(agent), '--project', str(project),
            '--model', args.model, '--host', args.host,
+           '--num-ctx', str(args.num_ctx),
            '--timeout', str(getattr(args, 'llm_timeout', 240)),
            'investigate', case['question'], '--out', str(folder),
            '--max-steps', str(args.max_steps), '--review-rounds',
@@ -559,6 +560,8 @@ def main(argv=None):
     p.add_argument('--agent', type=Path, default=ROOT / 'agent.py')
     p.add_argument('--model', default='nemotron-3.5-bolt:e4b')
     p.add_argument('--host', default='http://127.0.0.1:11434')
+    p.add_argument('--num-ctx', type=int, default=2048,
+                   help='Ollama context tokens per investigation (default 2048)')
     p.add_argument('--max-steps', type=int, default=4)
     p.add_argument('--review-rounds', type=int, default=1)
     p.add_argument('--max-llm-calls', type=int, default=80)
@@ -576,6 +579,8 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.model.strip().lower() == 'qwen3:8b':
         p.error('qwen3:8b is retired. Use Nemotron (default) or qwen3:4b.')
+    if args.num_ctx < 512:
+        p.error('--num-ctx must be >= 512')
     if args.llm_timeout < 1 or args.timeout < 1:
         p.error('--llm-timeout and --timeout must be positive seconds')
     cases = [c for c in read_cases() if args.suite == 'all' or c['suite'] == args.suite]
@@ -622,7 +627,7 @@ def main(argv=None):
     for suite in dict.fromkeys(c['suite'] for c in cases):
         projects[suite] = ensure_repo(suite, getattr(args, suite + '_path'), args.fetch_repos)
     run_dir.mkdir(parents=True, exist_ok=True)
-    configuration = {'suite': args.suite, 'mode': args.mode, 'model': args.model, 'host': args.host,
+    configuration = {'suite': args.suite, 'mode': args.mode, 'model': args.model, 'host': args.host, 'num_ctx': args.num_ctx,
                      'repository_commits': {suite: REPOS[suite][1] for suite in projects}}
     # Persist retrieval/compression settings so runs cannot silently mix modes.
     # Historical run configs lack this section: allow resuming their already
