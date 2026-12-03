@@ -37,6 +37,14 @@ def main(argv=None):
     import agent
     if 'investigate' not in remaining:
         return agent.main(remaining)
+    # Product defaults. Only explicit caller overrides may disable features
+    # (for example, a controlled historical A/B run).
+    for key in ('LOCAL_CODE_AGENT_MULTIWINDOW_PREFETCH',
+                'LOCAL_CODE_AGENT_TREE_RETRIEVAL',
+                'LOCAL_CODE_AGENT_CONTEXT_PACKING',
+                'LOCAL_CODE_AGENT_CONTEXT_COMPACTION',
+                'LOCAL_CODE_AGENT_CLAIM_AUDIT'):
+        os.environ.setdefault(key,'1')
     database = settings.semantic_db or os.environ.get('LOCAL_CODE_AGENT_EMBEDDING_DB')
     if database is None:
         raise SystemExit('Embedding DB is required: --semantic-db or LOCAL_CODE_AGENT_EMBEDDING_DB')
@@ -84,12 +92,19 @@ def main(argv=None):
     embedder = OllamaEmbedder(settings.semantic_model,host,settings.semantic_dimensions)
     # Retain only paths returned by index-backed retrieval, not model-guessed paths.
     line_windows = {}
+    dense_windows = {}
+    multi_window=os.environ.get('LOCAL_CODE_AGENT_MULTIWINDOW_PREFETCH','1')=='1'
 
     def semantic_search(repo, query, limit=6, *, strategy='v59'):
         if strategy!='v59':
             return original(repo,query,limit=limit,strategy=strategy)
         if settings.semantic_mode=='dense':
-            matches=dense_search(repo,query,database,embedder,limit=limit,per_file=1)
+            if multi_window:
+                matches,windows=dense_search(repo,query,database,embedder,limit=limit,
+                                             per_file=1,collect_windows_per_file=3)
+                dense_windows[query]=windows
+            else:
+                matches=dense_search(repo,query,database,embedder,limit=limit,per_file=1)
             rows=[{'path':item['path'], 'path_score':round(item['similarity']*100,4),
                    'file_role':'implementation', 'citation':False,
                    'kind':'semantic-file-candidate',
@@ -118,7 +133,7 @@ def main(argv=None):
     # produces numbered source evidence; these hints are not citations.
     original_validator=investigation_loop._validate_action
     def validate_with_embeddings(action):
-        if isinstance(action,dict) and action.get('tool')=='search_file':
+        if (not multi_window and isinstance(action,dict) and action.get('tool')=='search_file'):
             span=line_windows.get(action.get('path'))
             if span:
                 start,end=span
@@ -130,32 +145,34 @@ def main(argv=None):
 
     code_intelligence.search_file_candidates=semantic_search
     investigation_loop._validate_action=validate_with_embeddings
-    # structure_mmr is the default; disable prefetch to reproduce B/C0.
-    # The configured local reasoning model is reused in C3/C4 (no new service).
-    # The hook is an instance-local function installed before agent.main().
+    # Multi-window collection preserves the primary top-eight ranking.
+    # It no longer compresses all selected source into one 3000-character JSON.
+    # The investigation stage reads selected windows in context-sized batches.
     if os.environ.get('LOCAL_CODE_AGENT_PREFETCH','1')=='1':
-        from evidence_acquisition import acquire_evidence
-        def prefetch(repo, candidates, question, *, max_chars=3000,
-                     limit=6, llm=None):
-            multi_window=os.environ.get('LOCAL_CODE_AGENT_MULTIWINDOW_PREFETCH','0')=='1'
-            expanded=list(candidates)
-            if multi_window:
-                # Source-indexed dense alternatives are merely new locations to
-                # inspect; no benchmark answer labels or invented line refs.
-                alternatives=dense_search(
-                    repo,question,database,embedder,limit=24,per_file=3)
-                windows={(x.get('path'),x.get('line_start',x.get('start_line')),
-                          x.get('line_end',x.get('end_line'))) for x in expanded
-                         if isinstance(x,dict)}
-                for row in alternatives:
-                    location=(row['path'],row['start_line'],row['end_line'])
-                    if location not in windows:
-                        expanded.append(row)
-                        windows.add(location)
-            return acquire_evidence(repo,expanded,question,max_chars=max_chars,
-                                    limit=limit,mode=settings.compression_mode,llm=llm,
-                                    max_windows_per_file=2 if multi_window else 1)
-        investigation_loop._evidence_prefetch=prefetch
+        if multi_window and os.environ.get('LOCAL_CODE_AGENT_CONTEXT_PACKING','1')=='1':
+            def source_windows(repo,candidates,question):
+                from context_inference import distinct_windows
+                primary=list(candidates[:8])
+                paths={row.get('path') for row in primary if isinstance(row,dict)}
+                query=question[:700]
+                windows=dense_windows.get(query)
+                if windows is None:
+                    # Hybrid currently returns only the fused primary view.
+                    # This extra scan stays restricted to the primary files.
+                    _,windows=dense_search(repo,query,database,embedder,
+                                          limit=8,per_file=1,collect_windows_per_file=3)
+                    dense_windows[query]=windows
+                alternatives=[window for row in primary if isinstance(row,dict)
+                              for window in windows.get(row.get('path'),[])
+                              if window.get('path') in paths]
+                return distinct_windows(primary,alternatives,per_file=3,max_windows=24)
+            investigation_loop._source_window_candidates=source_windows
+        else:
+            from evidence_acquisition import acquire_evidence
+            def prefetch(repo,candidates,question,*,max_chars=3000,limit=6,llm=None):
+                return acquire_evidence(repo,candidates,question,max_chars=max_chars,
+                                        limit=limit,mode=settings.compression_mode,llm=llm)
+            investigation_loop._evidence_prefetch=prefetch
     return agent.main(remaining)
 
 
