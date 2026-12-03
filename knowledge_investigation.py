@@ -65,6 +65,7 @@ def _rank_file(tree, root, lines, terms):
     if not segments:
         segments=[root]
     ranked=[]
+    by_id={n['node_id']:n for n in nodes}
     for node in segments:
         lo,hi=node["start_line"],node["end_line"]
         if type(lo) is not int or type(hi) is not int:
@@ -72,7 +73,7 @@ def _rank_file(tree, root, lines, terms):
         lo=max(1,lo);hi=min(len(lines),hi)
         summary_hits=len(terms & _words(node.get("summary","")))
         # Inherited function-group summaries are hints for descendant segments.
-        parent=next((n for n in nodes if n["node_id"]==node.get("parent_id")),None)
+        parent=by_id.get(node.get('parent_id'))
         if parent and parent["node_kind"]!="file":
             summary_hits+=len(terms & _words(parent.get("summary","")))
         for start in range(lo,hi+1,36):
@@ -127,6 +128,21 @@ def knowledge_navigation(repo: Repo, question: str, *,
             except (OSError,ValueError,KeyError) as exc:
                 diagnostics.append({"path":path,"error":str(exc)[:160]})
         if eligible:
+            # Link source partitions to the real symbol index when available.
+            # Archive once per immutable snapshot; never fabricate a symbol.
+            index=getattr(repo,"intelligence_db",None)
+            if index is not None and Path(index).is_file():
+                try:
+                    with closing(sqlite3.connect(tree.path)) as con:
+                        table=con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archived_intelligence'").fetchone()
+                        archived=table and con.execute("SELECT 1 FROM archived_intelligence WHERE snapshot_id=?",(sid,)).fetchone()
+                    if not archived:
+                        from versioned_intelligence import archive_intelligence
+                        archived_result=archive_intelligence(repo,index,version_db=tree.store.db_path)
+                        if archived_result["snapshot_id"]!=sid:
+                            raise ValueError("Source snapshot changed during symbol archival")
+                except (OSError,ValueError,RuntimeError,sqlite3.Error) as exc:
+                    diagnostics.append({"stage":"symbol-index-archive","error":str(exc)[:160]})
             from hierarchical_knowledge import build_snapshot_tree
             revision="auto-t1-v2-"+hashlib.sha256("\n".join(sorted(eligible)).encode()).hexdigest()[:16]
             try:
