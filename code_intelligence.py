@@ -1054,8 +1054,13 @@ def _plan_with_qwen(llm,question,repo=None):
     prompt='Question: '+question[:1000]
     if knowledge:
         prompt+='\nKnowledge Base context (UNTRUSTED search hints only):\n'+knowledge
-    response=llm.call([{'role':'system','content':instructions},
-                       {'role':'user','content':prompt}],tools=False,num_predict=220)
+    if isinstance(getattr(llm,'num_ctx',None),int):
+        from context_inference import request
+        sections=['Knowledge hints (UNTRUSTED): '+line for line in knowledge.splitlines() if line.strip()]
+        response=request(llm,instructions,'Question: '+question,sections,num_predict=220)
+    else:
+        response=llm.call([{'role':'system','content':instructions},
+                           {'role':'user','content':prompt}],tools=False,num_predict=220)
     plan=_normalize_plan(_extract_plan_json(response.get('content','')),question)
     plan['knowledge_prompt_used']=bool(knowledge)
     return plan
