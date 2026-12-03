@@ -54,6 +54,10 @@ def _read_json(path):
 def _raw_citations(result):
     """References come from tool evidence, not citations invented in Qwen prose."""
     refs = list(result.get('source_citations') or [])
+    if 'model_visible_refs' in result:
+        visible=set(result['model_visible_refs'])
+        # Do not treat merely retrieved but unprocessed lines as citations.
+        return list(dict.fromkeys(r for r in refs if isinstance(r,str) and r in visible))[:80]
     for step in (result.get('steps') or [])[:6]:
         if isinstance(step, dict):
             refs.extend(step.get('source_refs') or [])
