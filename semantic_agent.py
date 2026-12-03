@@ -167,12 +167,13 @@ def main(argv=None):
                               if window.get('path') in paths]
                 return distinct_windows(primary,alternatives,per_file=3,max_windows=24)
             investigation_loop._source_window_candidates=source_windows
-        else:
-            from evidence_acquisition import acquire_evidence
-            def prefetch(repo,candidates,question,*,max_chars=3000,limit=6,llm=None):
-                return acquire_evidence(repo,candidates,question,max_chars=max_chars,
-                                        limit=limit,mode=settings.compression_mode,llm=llm)
-            investigation_loop._evidence_prefetch=prefetch
+        # Keep Structure-MMR (or the explicitly selected compression method)
+        # for compact navigation hints. It is NOT the total source budget.
+        from evidence_acquisition import acquire_evidence
+        def prefetch(repo,candidates,question,*,max_chars=3000,limit=6,llm=None):
+            return acquire_evidence(repo,candidates,question,max_chars=max_chars,
+                                    limit=limit,mode=settings.compression_mode,llm=llm)
+        investigation_loop._evidence_prefetch=prefetch
     return agent.main(remaining)
 
 
