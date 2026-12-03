@@ -1,0 +1,163 @@
+"""Regression for same-file multi-window, hierarchy and context overflow."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from codebase import Repo
+from context_inference import distinct_windows, source_units, synthesize, request
+from knowledge_investigation import knowledge_navigation
+from repository_knowledge_tree import RepositoryKnowledgeTree
+from source_versions import SourceVersionStore
+from local_workflow import CallBudgetExceeded
+
+
+class FakeOllama:
+    num_ctx=2048
+
+    def __init__(self, max_lines=2, max_calls=100):
+        self.max_lines=max_lines
+        self.max_calls=max_calls
+        self.calls=0
+        self.overflow=0
+
+    def call(self,messages,**kwargs):
+        self.calls+=1
+        if self.calls>self.max_calls:
+            raise CallBudgetExceeded("fake call budget")
+        prompt=messages[-1]["content"]
+        import re
+        lines=re.findall(r"(?m)^\s*(\d+) \| ",prompt)
+        if len(lines)>self.max_lines:
+            self.overflow+=1
+            raise RuntimeError('Ollama returned HTTP 400: {"error":"the prompt is longer than the context length currently available to the model"}')
+        if lines:
+            return {"content":"Observed behavior in a.py:"+lines[-1]+"."}
+        refs=re.findall(r"a\.py:\d+",prompt)
+        return {"content":"Combined "+", ".join(dict.fromkeys(refs))+"."}
+
+
+class MultiWindowContextTests(unittest.TestCase):
+    def test_distinct_same_file_windows_keep_primary_order(self):
+        primary=[{"path":"a.py","start_line":1,"end_line":48},
+                 {"path":"b.py","start_line":1,"end_line":48}]
+        alt=[{"path":"a.py","start_line":2,"end_line":49},
+             {"path":"a.py","start_line":101,"end_line":148},
+             {"path":"a.py","start_line":201,"end_line":248}]
+        out=distinct_windows(primary,alt)
+        self.assertEqual([(x["path"],x["start_line"]) for x in out],
+                         [("a.py",1),("b.py",1),("a.py",101),("a.py",201)])
+
+    def test_2048_overflow_bisects_and_keeps_all_lines(self):
+        units=[("a.py",i,f"{i} | value_{i} = {i}") for i in range(1,10)]
+        llm=FakeOllama()
+        result=synthesize(llm,"What is assigned?","Explain exact source.",units)
+        self.assertGreater(llm.overflow,0)
+        self.assertGreater(result["overflow_retries"],0)
+        self.assertEqual(result["source_lines_analyzed"],9)
+        self.assertEqual(len(result["visible_refs"]),9)
+        self.assertFalse(result["omitted_refs"])
+        self.assertFalse(result["partial"])
+        self.assertTrue(set(result["source_citations"])<=set(result["visible_refs"]))
+
+    def test_single_oversized_line_is_not_cited(self):
+        llm=FakeOllama(max_lines=0)
+        result=synthesize(llm,"What is assigned?","Explain source.",
+                          [("a.py",1,"1 | value=1")])
+        self.assertTrue(result["partial"])
+        self.assertEqual(result["omitted_refs"],["a.py:1"])
+        self.assertFalse(result["visible_refs"])
+        self.assertFalse(result["source_citations"])
+
+    def test_call_budget_exhaustion_is_explicit_partial(self):
+        llm=FakeOllama(max_calls=1)
+        units=[("a.py",i,f"{i} | value_{i}=1") for i in range(1,10)]
+        result=synthesize(llm,"What is assigned?","Explain source.",units)
+        self.assertTrue(result["budget_exhausted"])
+        self.assertTrue(result["partial"])
+        self.assertEqual(len(result["omitted_refs"])+len(result["visible_refs"]),9)
+
+    def test_unrelated_http_error_not_retried(self):
+        llm=FakeOllama()
+        with patch.object(llm,"call",side_effect=RuntimeError("Ollama returned HTTP 500: internal error")) as call:
+            with self.assertRaisesRegex(RuntimeError,"HTTP 500"):
+                synthesize(llm,"Question","Explain",[("a.py",1,"1 | x=1")])
+            self.assertEqual(call.call_count,1)
+
+    def test_planner_retries_only_optional_sections(self):
+        llm=FakeOllama()
+        seen=[]
+        def call(messages,**kwargs):
+            prompt=messages[-1]["content"]
+            seen.append(prompt)
+            if "second hint" in prompt:
+                raise RuntimeError("Ollama returned HTTP 400: the prompt is longer than the context length currently available to the model")
+            return {"content":"{}"}
+        with patch.object(llm,"call",side_effect=call):
+            self.assertEqual(request(llm,"Planner","Required question",["first hint","second hint"])["content"],"{}")
+        self.assertEqual(len(seen),2)
+        self.assertIn("Required question",seen[-1])
+        self.assertIn("first hint",seen[-1])
+
+    def test_real_source_windows_deduplicate_without_truncating(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/"src";root.mkdir()
+            (root/"a.py").write_text("one = 1\ntwo = 2\nthree = 3\n",encoding="utf-8")
+            repo=Repo(root)
+            units,errors=source_units(repo,[{"path":"a.py","start_line":1,"end_line":2},
+                                            {"path":"a.py","start_line":2,"end_line":3}])
+            self.assertFalse(errors)
+            self.assertEqual([line for _,line,_ in units],[1,2,3])
+            self.assertTrue(units[-1][2].endswith("three = 3"))
+
+    def test_lazy_tree_scans_late_regions_and_reuses_source_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/"src";root.mkdir()
+            lines=["ordinary = 0"]*220
+            lines[74]="retry_backoff = 3"
+            lines[179]="retry_backoff = 9"
+            (root/"a.py").write_text("\n".join(lines)+"\n",encoding="utf-8")
+            repo=Repo(root);db=Path(tmp)/"history.sqlite"
+            store=SourceVersionStore(repo,db)
+            sid=store.capture()
+            result=knowledge_navigation(repo,"retry backoff",snapshot_id=sid,
+                                        version_db=db,candidate_paths=["a.py"])
+            self.assertFalse(result["diagnostics"])
+            self.assertEqual(result["files_scanned"]["a.py"]["lines"],220)
+            for line in (75,180):
+                self.assertTrue(any(x["start_line"]<=line<=x["end_line"]
+                                    for x in result["windows"]),result)
+            self.assertEqual(result["citations"],[])
+            again=knowledge_navigation(repo,"retry backoff",snapshot_id=sid,
+                                       version_db=db,candidate_paths=["a.py"])
+            self.assertEqual(result["windows"],again["windows"])
+
+    def test_file_summary_descends_to_children_not_file_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/"src";root.mkdir()
+            lines=["ordinary = 0"]*220
+            lines[99]="checkpoint_restore = True"
+            lines[189]="checkpoint_restore = False"
+            (root/"a.py").write_text("\n".join(lines)+"\n",encoding="utf-8")
+            repo=Repo(root);db=Path(tmp)/"history.sqlite"
+            tree=RepositoryKnowledgeTree(repo,db);sid=tree.store.capture()
+            tree.add_node(node_id="file",snapshot_id=sid,node_kind="file",trust_tier="T3",
+                          summary="checkpoint restore",path="a.py",start_line=1,end_line=220,
+                          status="source_bound",evidence=[{"path":"a.py","start_line":1,"end_line":220}])
+            for name,lo,hi in [("early",1,70),("middle",71,140),("late",141,220)]:
+                tree.add_node(node_id=name,parent_id="file",snapshot_id=sid,node_kind="segment",
+                              trust_tier="T3",summary="checkpoint restore" if lo>1 else "ordinary",
+                              path="a.py",start_line=lo,end_line=hi,status="source_bound",
+                              evidence=[{"path":"a.py","start_line":lo,"end_line":hi}])
+            result=knowledge_navigation(repo,"checkpoint restore",snapshot_id=sid,
+                                        version_db=db,candidate_paths=["a.py"])
+            self.assertEqual(result["files_scanned"]["a.py"]["root_tier"],"T3")
+            self.assertEqual(result["files_scanned"]["a.py"]["segments_scanned"],3)
+            for line in (100,190):
+                self.assertTrue(any(x["start_line"]<=line<=x["end_line"]
+                                    for x in result["windows"]),result)
+            self.assertFalse(any(x["start_line"]==1 for x in result["windows"]))
+
+
+if __name__=="__main__":
+    unittest.main()
