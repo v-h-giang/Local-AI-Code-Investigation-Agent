@@ -636,7 +636,8 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
                 actions=tree_navigation['source_read_actions'][:2]+actions
             file_discovery['knowledge_tree_node_count']=len(tree_navigation['nodes'])
             file_discovery['knowledge_tree_citations_allowed']=False
-        except (ValueError,KeyError,OSError,RuntimeError):
+        except (ValueError,KeyError,OSError,RuntimeError) as exc:
+            navigation_errors.append('Knowledge tree retrieval: '+str(exc)[:180])
             tree_navigation={'nodes':[],'source_read_actions':[],
                              'fallback_required':True,'citations':[]}
     candidate_probe_paths=[x['path'] for x in candidate_probes]
@@ -655,7 +656,7 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
     prefetch = globals().get('_evidence_prefetch')
     prefetched=[]
     prefetch_chars=0
-    if callable(prefetch) and not (context_mode and callable(window_provider)):
+    if callable(prefetch):
         try:
             prefetched=prefetch(repo,candidates[:8],question,max_chars=3000,limit=6,
                                 llm=llm)
@@ -682,7 +683,7 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
             errors.append('Evidence prefetch: '+str(exc)[:150])
     # Prefetched source has already been read and exposed to the model.
     # Avoid consuming scarce tool steps probing the same file again by default.
-    if prefetch_chars:
+    if prefetch_chars and not context_mode:
         covered={item['path'] for item in prefetched if isinstance(item,dict)
                  and isinstance(item.get('path'),str)}
         actions=[action for action in actions
@@ -711,13 +712,13 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
         # Initial action and malformed/invalid/repeated suggestions: deterministic fallback.
         if step == 0:
             selection=_validate_action(actions[0]) if actions else None
-        if (selection is not None and selection['tool']=='search_file'
+        if (not context_mode and selection is not None and selection['tool']=='search_file'
                 and selection.get('path') in inspected_paths):
             selection=None
         if selection is None or action_key(selection) in used:
             selection=next((x for proposed in actions if (x:=_validate_action(proposed))
                             and action_key(x) not in used
-                            and not (x['tool']=='search_file'
+                            and not (not context_mode and x['tool']=='search_file'
                                      and x.get('path') in inspected_paths)),None)
         if selection is None:break
         key=action_key(selection)
@@ -873,7 +874,8 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
         from context_inference import source_units,synthesize,REF
         from claim_verification import audit_claims
         units,read_failures=source_units(repo,raw_windows,list(dict.fromkeys(raw_refs+citations)))
-        analyzed=synthesize(llm,question,instructions,units)
+        analyzed=synthesize(llm,question,
+                            instructions.replace('from Allowed citations','from the numbered source'),units)
         analyzed['source_read_failures']=read_failures
         analyzed['partial']=bool(analyzed['partial'] or read_failures or navigation_errors
                                  or (tree_navigation and tree_navigation.get('diagnostics')))
@@ -902,8 +904,8 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
         verification['enabled']=enabled
         return dict(result,answer=answer,unsupported_citations=unsupported,
                     claim_verification=verification,
-                    answer_status=('insufficient-evidence' if not visible else
-                                   'partial-context' if analyzed['partial'] else
+                    answer_status=('partial-context' if analyzed['partial'] else
+                                   'insufficient-evidence' if not visible else
                                    'qwen-grounded-attempt-with-unsupported-citations' if unsupported else
                                    'qwen-grounded-attempt'))
     from agent_context_memory import prompt_history
