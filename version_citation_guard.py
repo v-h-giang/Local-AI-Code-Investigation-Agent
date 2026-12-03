@@ -21,22 +21,27 @@ def audit_version_refs(repo: Repo, snapshot_id: int, refs: list[str], *,
     store=SourceVersionStore(repo,version_db)
     valid=[]
     invalid=[]
+    checked={}
     for ref in dict.fromkeys(refs):
         match=REF.fullmatch(ref) if isinstance(ref,str) else None
         if not match:
             invalid.append({"ref":ref,"reason":"invalid_ref_format"})
             continue
         path,line=match.group(1),int(match.group(2))
-        try:
-            historical=store.read_raw(snapshot_id,path)
-            live=repo._safe(path).read_bytes()
-            lines=_decode(historical).splitlines()
-        except (KeyError,ValueError,OSError,UnicodeError):
-            invalid.append({"ref":ref,"reason":"source_missing_or_disallowed"})
-            continue
-        if hashlib.sha256(historical).digest()!=hashlib.sha256(live).digest():
-            invalid.append({"ref":ref,"reason":"checkout_does_not_match_source_version"})
-        elif not 1<=line<=len(lines):
+        if path not in checked:
+            try:
+                historical=store.read_raw(snapshot_id,path)
+                live=repo._safe(path).read_bytes()
+                count=len(_decode(historical).splitlines())
+                reason=(None if hashlib.sha256(historical).digest()==hashlib.sha256(live).digest()
+                        else "checkout_does_not_match_source_version")
+                checked[path]=(reason,count)
+            except (KeyError,ValueError,OSError,UnicodeError):
+                checked[path]=("source_missing_or_disallowed",0)
+        reason,count=checked[path]
+        if reason:
+            invalid.append({"ref":ref,"reason":reason})
+        elif not 1<=line<=count:
             invalid.append({"ref":ref,"reason":"line_not_in_source_version"})
         else:
             valid.append(ref)
