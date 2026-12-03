@@ -351,7 +351,9 @@ def main(argv=None):
                             llm=llm,version_db=version_db,num_ctx=a.num_ctx,
                             max_claims=4)
                 from investigation_report import write_investigation
-                effective_status='insufficient-evidence' if result.get('answer_status')=='insufficient-evidence' else 'completed'
+                answer_status=result.get('answer_status')
+                effective_status=('insufficient-evidence' if answer_status=='insufficient-evidence'
+                                  else 'partial' if answer_status=='partial-context' else 'completed')
                 output=write_investigation(repo,a.out,result,question=a.question,status=effective_status,
                     markdown=(not a.no_markdown or a.report_format!='md'),diagram=not a.no_diagram,
                     update_drawio=not a.no_update_drawio,overwrite_drawio=a.overwrite_drawio,
@@ -377,7 +379,7 @@ def main(argv=None):
                     if updated: print('Annotated architecture diagrams:',len(updated),'(kept originals)')
                     else:print('Annotated architecture: no existing base Draw.io found; run architecture first.')
                 print('Technical JSON:',output['json'])
-                return 0
+                return 2 if output['status']=='partial' else 0
             print(json.dumps(result,ensure_ascii=False,indent=2));return 0
         if a.command=='search': print(repo.search_code(a.query, a.pattern, a.limit));return 0
         if a.command=='refs': print(repo.find_symbol(a.symbol));return 0
