@@ -39,12 +39,11 @@ def main(argv=None):
         return agent.main(remaining)
     # Product defaults. Only explicit caller overrides may disable features
     # (for example, a controlled historical A/B run).
-    for key in ('LOCAL_CODE_AGENT_MULTIWINDOW_PREFETCH',
-                'LOCAL_CODE_AGENT_TREE_RETRIEVAL',
-                'LOCAL_CODE_AGENT_CONTEXT_PACKING',
-                'LOCAL_CODE_AGENT_CONTEXT_COMPACTION',
-                'LOCAL_CODE_AGENT_CLAIM_AUDIT'):
-        os.environ.setdefault(key,'1')
+    feature_defaults=('LOCAL_CODE_AGENT_MULTIWINDOW_PREFETCH',
+                      'LOCAL_CODE_AGENT_TREE_RETRIEVAL',
+                      'LOCAL_CODE_AGENT_CONTEXT_PACKING',
+                      'LOCAL_CODE_AGENT_CONTEXT_COMPACTION',
+                      'LOCAL_CODE_AGENT_CLAIM_AUDIT')
     database = settings.semantic_db or os.environ.get('LOCAL_CODE_AGENT_EMBEDDING_DB')
     if database is None:
         raise SystemExit('Embedding DB is required: --semantic-db or LOCAL_CODE_AGENT_EMBEDDING_DB')
@@ -133,7 +132,8 @@ def main(argv=None):
     # produces numbered source evidence; these hints are not citations.
     original_validator=investigation_loop._validate_action
     def validate_with_embeddings(action):
-        if (not multi_window and isinstance(action,dict) and action.get('tool')=='search_file'):
+        if (isinstance(action,dict) and action.get('tool')=='search_file'
+                and not action.get('scope_full_file')):
             span=line_windows.get(action.get('path'))
             if span:
                 start,end=span
@@ -143,6 +143,8 @@ def main(argv=None):
                                            'end_line':min(start+99,end+8)})
         return original_validator(action)
 
+    original_hooks={key:getattr(investigation_loop,key,None)
+                    for key in ('_source_window_candidates','_evidence_prefetch')}
     code_intelligence.search_file_candidates=semantic_search
     investigation_loop._validate_action=validate_with_embeddings
     # Multi-window collection preserves the primary top-eight ranking.
@@ -174,7 +176,23 @@ def main(argv=None):
             return acquire_evidence(repo,candidates,question,max_chars=max_chars,
                                     limit=limit,mode=settings.compression_mode,llm=llm)
         investigation_loop._evidence_prefetch=prefetch
-    return agent.main(remaining)
+    # Defaults apply throughout this invocation, but do not leak into other
+    # in-process consumers/tests or mutate the parent shell.
+    added=[key for key in feature_defaults if key not in os.environ]
+    for key in added:
+        os.environ[key]='1'
+    try:
+        return agent.main(remaining)
+    finally:
+        for key in added:
+            os.environ.pop(key,None)
+        code_intelligence.search_file_candidates=original
+        investigation_loop._validate_action=original_validator
+        for key,previous in original_hooks.items():
+            if previous is None:
+                if hasattr(investigation_loop,key):delattr(investigation_loop,key)
+            else:
+                setattr(investigation_loop,key,previous)
 
 
 if __name__=='__main__':
