@@ -281,6 +281,14 @@ def valid_candidate_file(project, path):
 def visible_tool_refs(project, investigation):
     """Count only real path:line locations retained in the model's tool history."""
     refs=set()
+    if 'model_visible_refs' in investigation:
+        for raw in investigation.get('model_visible_refs') or []:
+            if isinstance(raw,str) and ':' in raw:
+                path,_,line=raw.rpartition(':')
+                validated=valid_ref(project,{'path':path,'line':line})
+                if validated:
+                    refs.add(validated)
+        return refs
     for step in (investigation.get('steps') or []):
         if not isinstance(step,dict):
             continue
@@ -373,6 +381,13 @@ def machine_metrics(case, project, folder, stdout=''):
     metrics['answer_status'] = investigation.get('answer_status')
     metrics['answer_text'] = str(investigation.get('answer') or '')[:12000]
     metrics['machine_result_available'] = True
+    ctx=investigation.get('context_inference') or {}
+    if ctx:
+        metrics.update(context_partial=bool(ctx.get('partial')),
+                       source_lines_planned=ctx.get('source_lines_planned'),
+                       source_lines_analyzed=investigation.get('source_lines_analyzed'),
+                       context_overflow_retries=ctx.get('overflow_retries'),
+                       source_batches=ctx.get('source_batches'))
     return str(machine.get('status', 'unknown')), metrics
 
 
@@ -400,7 +415,7 @@ def run_case(case, project, agent, run_dir, args):
     folder.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, str(agent), '--project', str(project),
            '--model', args.model, '--host', args.host,
-           '--num-ctx', str(args.num_ctx),
+           '--num-ctx', str(getattr(args,'num_ctx',2048)),
            '--timeout', str(getattr(args, 'llm_timeout', 240)),
            'investigate', case['question'], '--out', str(folder),
            '--max-steps', str(args.max_steps), '--review-rounds',
@@ -496,6 +511,11 @@ def save_report(run_dir, records, args, selected_count, cases=None):
                'recovered_machine_records': sum(x.get('recovered_from_machine', False) for x in records),
                'machine_results_available': sum(x.get('machine_result_available', False) for x in records),
                'insufficient_evidence_cases': sum(x.get('status') == 'insufficient-evidence' for x in records),
+               'partial_context_cases':sum(bool(x.get('context_partial')) for x in records),
+               'source_lines_planned':sum(x.get('source_lines_planned') or 0 for x in records),
+               'source_lines_analyzed':sum(x.get('source_lines_analyzed') or 0 for x in records),
+               'context_overflow_retries':sum(x.get('context_overflow_retries') or 0 for x in records),
+               'source_batches':sum(x.get('source_batches') or 0 for x in records),
                'cases_with_valid_evidence': with_evidence,
                'failed_or_timed_out': failed + missing,
                'elapsed_seconds_total': round(sum(times), 3),
@@ -557,7 +577,8 @@ def main(argv=None):
     p.add_argument('--fetch-repos', action='store_true')
     p.add_argument('--repocontextbench-path', type=Path)
     p.add_argument('--stackrepoqa-path', type=Path)
-    p.add_argument('--agent', type=Path, default=ROOT / 'agent.py')
+    p.add_argument('--agent',type=Path,default=None,
+                   help='AI default: semantic_agent.py; non-AI default: agent.py. Explicit agent.py selects lexical baseline.')
     p.add_argument('--model', default='nemotron-3.5-bolt:e4b')
     p.add_argument('--host', default='http://127.0.0.1:11434')
     p.add_argument('--num-ctx', type=int, default=2048,
@@ -609,7 +630,7 @@ def main(argv=None):
         check_run_id(args.run_id)
     except ValueError as exc:
         p.error(str(exc))
-    agent = args.agent.expanduser().resolve()
+    agent = (args.agent or ROOT / ('semantic_agent.py' if args.mode=='ai' else 'agent.py')).expanduser().resolve()
     if not agent.is_file():
         p.error('Agent CLI not found: ' + str(agent))
     run_dir = RESULTS / args.run_id
@@ -627,7 +648,18 @@ def main(argv=None):
     for suite in dict.fromkeys(c['suite'] for c in cases):
         projects[suite] = ensure_repo(suite, getattr(args, suite + '_path'), args.fetch_repos)
     run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        agent_commit=git('rev-parse','HEAD',cwd=ROOT,timeout=10)
+        agent_dirty=bool(git('status','--porcelain','--untracked-files=no',cwd=ROOT,timeout=10))
+    except (RuntimeError,OSError,subprocess.TimeoutExpired):
+        agent_commit=None
+        agent_dirty=None
     configuration = {'suite': args.suite, 'mode': args.mode, 'model': args.model, 'host': args.host, 'num_ctx': args.num_ctx,
+                     'agent':agent.name,'agent_git_commit':agent_commit,'agent_dirty':agent_dirty,
+                     'max_steps':args.max_steps,'review_rounds':args.review_rounds,
+                     'max_llm_calls':args.max_llm_calls,'timeout':args.timeout,'llm_timeout':args.llm_timeout,
+                     'context_packing':os.environ.get('LOCAL_CODE_AGENT_CONTEXT_PACKING','1'),
+                     'evidence_metrics_version':'model-visible-and-final-citations-v2',
                      'repository_commits': {suite: REPOS[suite][1] for suite in projects}}
     # Persist retrieval/compression settings so runs cannot silently mix modes.
     # Historical run configs lack this section: allow resuming their already
@@ -639,8 +671,10 @@ def main(argv=None):
             'prefetch':os.environ.get('LOCAL_CODE_AGENT_PREFETCH','1'),
             'embedding_model':os.environ.get('LOCAL_CODE_AGENT_SEMANTIC_MODEL','qwen3-embedding:0.6b'),
             'embedding_dimensions':os.environ.get('LOCAL_CODE_AGENT_SEMANTIC_DIMENSIONS','1024'),
-            'context_compaction':os.environ.get('LOCAL_CODE_AGENT_CONTEXT_COMPACTION','0'),
-            'claim_audit':os.environ.get('LOCAL_CODE_AGENT_CLAIM_AUDIT','0')}
+            'context_compaction':os.environ.get('LOCAL_CODE_AGENT_CONTEXT_COMPACTION','1'),
+            'claim_audit':os.environ.get('LOCAL_CODE_AGENT_CLAIM_AUDIT','1'),
+            'multiwindow':os.environ.get('LOCAL_CODE_AGENT_MULTIWINDOW_PREFETCH','1'),
+            'hierarchical_retrieval':os.environ.get('LOCAL_CODE_AGENT_TREE_RETRIEVAL','1')}
     cfgfile = run_dir / 'run_config.json'
     if cfgfile.is_file():
         previous_config=json.loads(cfgfile.read_text(encoding='utf-8'))
