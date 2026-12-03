@@ -501,11 +501,15 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
             or os.environ.get('LOCAL_CODE_AGENT_TREE_RETRIEVAL','0')=='1'):
         from source_versions import SourceVersionStore
         version_guard_snapshot=SourceVersionStore(repo,version_history_db).capture()
+    def validate_step(action):
+        if context_mode and isinstance(action,dict) and action.get('tool')=='search_file':
+            action=dict(action,scope_full_file=True)
+        return _validate_action(action)
     # Free deterministic file discovery precedes the bounded AI tool loop.
     # Candidates are navigation hints, NOT file:line citations.
     file_discovery={'candidates':[]}
     try:
-        file_discovery=_tool_execute(repo,_validate_action(
+        file_discovery=_tool_execute(repo,validate_step(
             {'tool':'discover_files','query':question[:700]}))
     except (ValueError,TypeError,RuntimeError,KeyError,OSError):
         pass
@@ -703,7 +707,7 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
                     # Do not finish with only filename candidates and no source lines.
                     if citations:break
                 if decision.get('action')=='tool':
-                    selection=_validate_action(decision)
+                    selection=validate_step(decision)
                     # Discovery already ran for free; do not spend a step repeating it.
                     if selection and selection['tool']=='discover_files':selection=None
                     reason=str(decision.get('reason',''))[:120]
@@ -711,12 +715,12 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
                 errors.append('Qwen tool decision fallback: '+str(exc)[:150])
         # Initial action and malformed/invalid/repeated suggestions: deterministic fallback.
         if step == 0:
-            selection=_validate_action(actions[0]) if actions else None
+            selection=validate_step(actions[0]) if actions else None
         if (not context_mode and selection is not None and selection['tool']=='search_file'
                 and selection.get('path') in inspected_paths):
             selection=None
         if selection is None or action_key(selection) in used:
-            selection=next((x for proposed in actions if (x:=_validate_action(proposed))
+            selection=next((x for proposed in actions if (x:=validate_step(proposed))
                             and action_key(x) not in used
                             and not (not context_mode and x['tool']=='search_file'
                                      and x.get('path') in inspected_paths)),None)
@@ -804,7 +808,7 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
             review_log.append({'round':review_number+1,'status':'finished',
                                'gap':str(decision.get('gap',''))[:150]})
             break
-        selection=_validate_action(decision)
+        selection=validate_step(decision)
         if selection is None or action_key(selection) in used:
             review_log.append({'round':review_number+1,'status':'rejected-action'})
             break
@@ -889,12 +893,19 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
         visible_set=set(visible)
         answer=analyzed['answer']
         cited=[ref for ref in analyzed['source_citations'] if ref in visible_set]
+        # Historical source_citations means source evidence, not necessarily
+        # a citation appearing in prose. Keep that metric separate from the
+        # final-answer citation list and admit only model-visible coordinates.
+        batch_cited=[ref for finding in analyzed['batch_findings']
+                     for ref in finding.get('refs',[]) if ref in visible_set]
+        evidence=list(dict.fromkeys(cited+[ref for ref in citations if ref in visible_set]+batch_cited))
+        result['final_answer_citations']=cited
         unsupported=sorted(set(REF.findall(answer))-visible_set)
         if analyzed['partial'] and not answer.startswith('Kết quả phân tích chưa đầy đủ'):
             answer='Kết quả phân tích chưa đầy đủ; xem thông tin context.\n\n'+answer
         result['context_inference']=analyzed
         result['model_visible_refs']=visible
-        result['source_citations']=cited
+        result['source_citations']=evidence
         result['source_lines_planned']=analyzed['source_lines_planned']
         result['source_lines_analyzed']=len(visible)
         result['answer_completion_status']='partial-context' if analyzed['partial'] else 'context-batches-completed'
