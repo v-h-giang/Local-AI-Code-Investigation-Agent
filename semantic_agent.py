@@ -81,7 +81,8 @@ def main(argv=None):
             raise SystemExit('Semantic index recovery completed without database: '
                              +str(database))
 
-    from semantic_retrieval import OllamaEmbedder, dense_search, hybrid_search, scoped_hybrid_search
+    from semantic_retrieval import (OllamaEmbedder, dense_search, hybrid_search,
+                                    scoped_hybrid_search, source_file_role)
     from code_intelligence import search_file_candidates as original
     import code_intelligence
     import investigation_loop
@@ -105,7 +106,7 @@ def main(argv=None):
             else:
                 matches=dense_search(repo,query,database,embedder,limit=limit,per_file=1)
             rows=[{'path':item['path'], 'path_score':round(item['similarity']*100,4),
-                   'file_role':'implementation', 'citation':False,
+                   'file_role':source_file_role(item['path']), 'citation':False,
                    'kind':'semantic-file-candidate',
                    'candidate_origin':'qwen3-embedding',
                    'line_hint':item['line_hint'],
@@ -115,10 +116,16 @@ def main(argv=None):
             rows=scoped_hybrid_search(repo,query,database,embedder,limit=limit,
                                       lexical_search=original)
         else:
-            rows=hybrid_search(repo,query,database,embedder,limit=limit,
-                               lexical_search=original,
-                               include_symbols=settings.semantic_mode.startswith('hybrid_symbol'),
-                               symbol_confidence_gate=(settings.semantic_mode=='hybrid_symbol_gated'))
+            result=hybrid_search(repo,query,database,embedder,limit=limit,
+                                 lexical_search=original,
+                                 include_symbols=settings.semantic_mode.startswith('hybrid_symbol'),
+                                 symbol_confidence_gate=(settings.semantic_mode=='hybrid_symbol_gated'),
+                                 collect_windows_per_file=3 if multi_window else 0)
+            if multi_window:
+                rows,windows=result
+                dense_windows[query]=windows
+            else:
+                rows=result
         for item in rows:
             if isinstance(item.get('line_hint'),int) and item.get('path') not in line_windows:
                 line_windows[item['path']]=(int(item.get('line_start',item['line_hint'])),
@@ -154,20 +161,21 @@ def main(argv=None):
         if multi_window and os.environ.get('LOCAL_CODE_AGENT_CONTEXT_PACKING','1')=='1':
             def source_windows(repo,candidates,question):
                 from context_inference import distinct_windows
-                primary=list(candidates[:8])
+                # Eight primary and up to four planner-derived file leads.
+                primary=list(candidates[:12])
                 paths={row.get('path') for row in primary if isinstance(row,dict)}
                 query=question[:700]
                 windows=dense_windows.get(query)
                 if windows is None:
-                    # Hybrid currently returns only the fused primary view.
-                    # This extra scan stays restricted to the primary files.
+                    # Scoped/legacy searches may not have retained windows.
+                    # Ordinary hybrid and dense modes reuse the original scan.
                     _,windows=dense_search(repo,query,database,embedder,
                                           limit=8,per_file=1,collect_windows_per_file=3)
                     dense_windows[query]=windows
                 alternatives=[window for row in primary if isinstance(row,dict)
                               for window in windows.get(row.get('path'),[])
                               if window.get('path') in paths]
-                return distinct_windows(primary,alternatives,per_file=3,max_windows=24)
+                return distinct_windows(primary,alternatives,per_file=3,max_windows=36)
             investigation_loop._source_window_candidates=source_windows
         # Keep Structure-MMR (or the explicitly selected compression method)
         # for compact navigation hints. It is NOT the total source budget.
