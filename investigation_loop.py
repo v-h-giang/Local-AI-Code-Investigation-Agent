@@ -637,7 +637,7 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
                     for i in range(max(len(dense),len(tree))):
                         if i<len(dense):alternates.append(dense[i])
                         if i<len(tree):alternates.append(tree[i])
-                raw_windows=distinct_windows(primary,alternates,per_file=3,max_windows=36)
+                raw_windows=distinct_windows(primary,alternates,per_file=3,max_windows=48)
                 # Raw windows are analyzed by the synthesis stage, not counted
                 # against the four interactive tool actions.
             else:
