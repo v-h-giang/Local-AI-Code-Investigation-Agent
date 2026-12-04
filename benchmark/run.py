@@ -685,7 +685,8 @@ def main(argv=None):
             'claim_audit':os.environ.get('LOCAL_CODE_AGENT_CLAIM_AUDIT','1'),
             'multiwindow':os.environ.get('LOCAL_CODE_AGENT_MULTIWINDOW_PREFETCH','1'),
             'hierarchical_retrieval':os.environ.get('LOCAL_CODE_AGENT_TREE_RETRIEVAL','1'),
-            'source_scope_max_files':12,
+            'primary_and_planner_scope_max_files':12,
+            'additional_tree_scope_max_files':4,
             'version_guard':os.environ.get('LOCAL_CODE_AGENT_VERSION_GUARD','0')}
     cfgfile = run_dir / 'run_config.json'
     if cfgfile.is_file():
