@@ -348,16 +348,35 @@ def _query_vector(conn, embedder, query):
     return vector
 
 
+def source_file_role(path):
+    """Path-derived navigation role, never a claim about runtime execution."""
+    normalized=str(path).replace("\\","/").casefold()
+    parts=normalized.split("/")
+    name=parts[-1]
+    if normalized.endswith((".md",".rst",".adoc",".txt")) or name.startswith("readme"):
+        return "documentation"
+    if (any(p in ("test","tests","testdata","integration_tests","unit_tests","__tests__") for p in parts[:-1])
+            or name.startswith("test_") or name.endswith(("_test.py","_test.go",".test.ts",".spec.ts"))):
+        return "test"
+    if any(p in ("sample","samples","example","examples","demo","demos") for p in parts[:-1]):
+        return "sample"
+    if normalized.endswith((".py",".pyi",".cs",".fs",".java",".go",".rs",".c",".cpp",".cc",
+                            ".h",".hpp",".f",".f90",".f95",".cob",".cbl",".kt",".scala",
+                            ".js",".ts",".tsx",".rb",".php",".swift",".mxml",".as")):
+        return "implementation"
+    return "other"
+
+
 def dense_search(repo, query, db, embedder, limit=40, *, per_file=2,
                  collect_windows_per_file=0):
     """Find code passages with path and actual line spans; no verified citation.
 
-    Optional offline-only collect_windows_per_file returns (rows, all_windows)
+    Optional collect_windows_per_file returns (rows, all_windows)
     using the SAME query embedding and scored chunks. The original return
     value and ranking are unchanged when the option is zero.
     """
     if not query.strip():
-        return []
+        return ([],{}) if collect_windows_per_file else []
     if not Path(db).is_file():
         raise FileNotFoundError('Embedding DB missing: ' + str(db))
     with closing(sqlite3.connect(db)) as conn:
@@ -415,9 +434,12 @@ def _rrf(ranked_views, limit=20, rrf_k=40):
             row=info.setdefault(path,{'path':path, 'retrieval_views':[],
                                       'citation':False, 'candidate_origin':'qwen3-hybrid',
                                       'kind':'hybrid-file-candidate',
-                                      'file_role':'other'})
+                                      'file_role':source_file_role(path)})
             row['retrieval_views'].append(name)
-            if item.get('file_role') and item['file_role']!='other':
+            # A known path role must not be overwritten by an indiscriminate
+            # 'implementation' label on a symbol/dense hit. Explicit lexical
+            # classification can refine otherwise unclassified paths.
+            if row['file_role']=='other' and item.get('file_role') not in (None,'other'):
                 row['file_role']=item['file_role']
             hint = item.get('line_hint', item.get('line'))
             if isinstance(hint,int) and (name in ('dense','exact-symbol') or 'line_hint' not in row):
@@ -514,7 +536,8 @@ def symbol_candidates(repo, question, limit=30, *, confidence_gate=False):
 
 def hybrid_search(repo, question, db, embedder, *, limit=20,
                   lexical_search=None, source_search=None, include_symbols=False,
-                  symbol_search=None, symbol_confidence_gate=False):
+                  symbol_search=None, symbol_confidence_gate=False,
+                  collect_windows_per_file=0):
     """Independent BM25-file + BM25-line + dense views. Gold-blind RRF."""
     if lexical_search is None:
         from code_intelligence import search_file_candidates
@@ -524,7 +547,11 @@ def hybrid_search(repo, question, db, embedder, *, limit=20,
         source_search = search_relevant_sources
     lexical = lexical_search(repo,question,limit=40,strategy='v59')
     line_hits = source_search(repo,question,limit=30)
-    dense = dense_search(repo,question,db,embedder,limit=60,per_file=1)
+    if collect_windows_per_file:
+        dense,windows = dense_search(repo,question,db,embedder,limit=60,per_file=1,
+                                    collect_windows_per_file=collect_windows_per_file)
+    else:
+        dense = dense_search(repo,question,db,embedder,limit=60,per_file=1)
     views=[('filename',1.0,lexical),('fts-line',1.1,line_hits),
            ('dense',1.4,dense)]
     if include_symbols:
@@ -534,7 +561,10 @@ def hybrid_search(repo, question, db, embedder, *, limit=20,
         else:
             symbols=symbol_search(repo,question,limit=30)
         views.append(('exact-symbol',1.3,symbols))
-    return _rrf(views,limit=limit)
+    ranked=_rrf(views,limit=limit)
+    if collect_windows_per_file:
+        return ranked,windows
+    return ranked
 
 
 def scoped_hybrid_search(repo, question, db, embedder, *, limit=20,
