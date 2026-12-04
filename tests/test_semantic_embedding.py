@@ -8,7 +8,7 @@ import unittest
 
 from semantic_retrieval import (
     OllamaEmbedder, _chunk_lines, _rrf, dense_search, hybrid_search, index_project,
-    require_local_host,
+    require_local_host, source_file_role,
 )
 
 
@@ -98,6 +98,29 @@ class SemanticEmbeddingTests(unittest.TestCase):
         self.assertEqual(len(found),2)
         self.assertIn('checkpoint_impl.f90',{x['path'] for x in found})
         self.assertTrue(all(not x['citation'] for x in found))
+
+    def test_hybrid_multiwindow_reuses_one_query_and_same_ranking(self):
+        index_project(self.repo,self.intelligence,self.db,self.embedder)
+        kwargs=dict(limit=8,lexical_search=lambda *a,**k:[],
+                    source_search=lambda *a,**k:[])
+        before=hybrid_search(self.repo,'resume workflow',self.db,self.embedder,**kwargs)
+        previous=len(self.embedder.calls)
+        after,windows=hybrid_search(self.repo,'resume workflow',self.db,self.embedder,
+                                   collect_windows_per_file=3,**kwargs)
+        self.assertEqual(before,after)
+        self.assertEqual(self.embedder.calls[previous:],[(True,1)])
+        self.assertEqual(set(windows),{'checkpoint_impl.f90','orders.f90'})
+        self.assertTrue(all(not row['citation'] for rows in windows.values() for row in rows))
+
+    def test_role_classification_distinguishes_source_test_sample_and_docs(self):
+        paths=['src/workflow.py','tests/test_workflow.py','samples/workflow.py',
+               'samples/README.md','src/TestData/input.json','README.md']
+        self.assertEqual([source_file_role(p) for p in paths],
+                         ['implementation','test','sample','documentation','test','documentation'])
+        ranked=_rrf([('dense',1.4,[{'path':'samples/README.md','file_role':'implementation'}]),
+                     ('exact-symbol',1.3,[{'path':'tests/test_workflow.py','file_role':'implementation'}])])
+        self.assertEqual({row['path']:row['file_role'] for row in ranked},
+                         {'samples/README.md':'documentation','tests/test_workflow.py':'test'})
 
     def test_bad_host_and_wrong_project_rejected(self):
         for bad in ['https://localhost:11434','http://198.51.100.15:11434',
@@ -195,14 +218,24 @@ class SemanticAgentWrapperTests(unittest.TestCase):
             outcomes['args']=argv
             outcomes['hybrid']=fake_ci.search_file_candidates(object(),'how does this resume?',limit=8)
             outcomes['baseline']=fake_ci.search_file_candidates(object(),'resume',strategy='baseline')
+            secondary=[{'path':'f'+str(i)+'.f90'} for i in range(7)]
+            secondary.append({'path':'secondary.f90','candidate_origin':'qwen-plan-search'})
+            outcomes['windows']=fake_loop._source_window_candidates(
+                object(),outcomes['hybrid']+secondary,'how does this resume?')
             outcomes['validated']=fake_loop._validate_action({
                 'tool':'search_file','path':'source.f90','query':'resume'})
             return 0
         fake_agent.main=agent_main
         def stub_hybrid(*args,**kwargs):
-            return [{'path':'source.f90','file_role':'implementation',
-                     'line_hint':18,'line_start':12,'line_end':32,
-                     'citation':False}]
+            rows=[{'path':'source.f90','file_role':'implementation',
+                   'line_hint':18,'line_start':12,'line_end':32,
+                   'citation':False}]
+            if kwargs.get('collect_windows_per_file'):
+                return rows,{'source.f90':[{'path':'source.f90','start_line':12,
+                                            'end_line':32,'citation':False}],
+                             'secondary.f90':[{'path':'secondary.f90','start_line':70,
+                                               'end_line':90,'citation':False}]}
+            return rows
         with patch.dict(sys.modules,{
                 'agent':fake_agent,
                 'code_intelligence':fake_ci,
@@ -214,6 +247,7 @@ class SemanticAgentWrapperTests(unittest.TestCase):
         self.assertEqual(code,0)
         self.assertEqual(outcomes['hybrid'][0]['path'],'source.f90')
         self.assertEqual(outcomes['baseline'][0]['path'],'fallback.f90')
+        self.assertIn('secondary.f90',{row['path'] for row in outcomes['windows']})
         self.assertEqual(outcomes['validated']['tool'],'read_source')
         self.assertEqual(outcomes['validated']['path'],'source.f90')
         self.assertEqual(outcomes['validated']['start_line'],4)
