@@ -115,7 +115,9 @@ def knowledge_navigation(repo: Repo, question: str, *,
             for child in _descendants(tree,node):
                 if child["node_kind"]=="file" and terms & _words(child["summary"]):
                     extra.append(child["path"])
-    paths+= [p for p in dict.fromkeys(extra) if p not in paths][:max(0,12-len(paths))]
+    # Keep the four potential global-tree leads that existed with the old
+    # eight-file scope, even when four planner-derived files are also present.
+    paths+= [p for p in dict.fromkeys(extra) if p not in paths][:4]
     # Reuse existing immutable revisions. For a new candidate file, build
     # full-line T1 structure now, without pretending a T1 node is AI summary.
     roots=_file_roots(tree,sid,paths)
@@ -184,7 +186,7 @@ def knowledge_navigation(repo: Repo, question: str, *,
                         "status","summary","path","start_line","end_line")})
         except (OSError,ValueError,KeyError,sqlite3.Error) as exc:
             diagnostics.append({"path":path,"error":str(exc)[:160]})
-    windows=distinct_windows([],scored,per_file=per_file,max_windows=36)
+    windows=distinct_windows([],scored,per_file=per_file,max_windows=48)
     actions=[{"tool":"read_source","path":w["path"],
               "start_line":w["start_line"],"end_line":w["end_line"]} for w in windows]
     for node in safe:
