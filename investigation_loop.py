@@ -601,7 +601,7 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
     window_provider=globals().get('_source_window_candidates')
     if context_mode and callable(window_provider):
         try:
-            raw_windows=window_provider(repo,candidates[:8],question)
+            raw_windows=window_provider(repo,candidates[:12],question)
         except (ValueError,TypeError,RuntimeError,KeyError,OSError) as exc:
             navigation_errors.append('Multi-window retrieval: '+str(exc)[:180])
     if os.environ.get('LOCAL_CODE_AGENT_TREE_RETRIEVAL','0')=='1':
@@ -610,7 +610,7 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
             tree_navigation=knowledge_navigation(
                 repo,question,version_db=version_history_db,
                 snapshot_id=version_guard_snapshot,max_hits=6,
-                candidate_paths=[c['path'] for c in candidates[:8]
+                candidate_paths=[c['path'] for c in candidates[:12]
                                  if isinstance(c,dict) and isinstance(c.get('path'),str)])
             # Keep distinct regions from both search mechanisms; no 3000-char
             # competition between raw source windows.
@@ -654,6 +654,12 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
                       for x in tree_navigation['diagnostics'])
     planned_windows=list(raw_windows)
     file_discovery['planned_source_windows']=planned_windows
+    file_discovery['source_scope_paths']=list(dict.fromkeys(
+        row['path'] for row in planned_windows))
+    secondary_paths={row['path'] for row in candidates[8:12]
+                     if isinstance(row,dict) and row.get('candidate_origin')=='qwen-plan-search'}
+    file_discovery['secondary_scoped_paths']=[
+        path for path in file_discovery['source_scope_paths'] if path in secondary_paths]
     # The semantic wrapper may install an opt-in deterministic reader. Existing
     # agent.py remains unchanged when the hook is absent. Only source lines
     # actually returned in compressed excerpts count as observations.
