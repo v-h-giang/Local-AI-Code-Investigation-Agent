@@ -191,6 +191,41 @@ class MultiWindowContextTests(unittest.TestCase):
                                        version_db=db,candidate_paths=["a.py"])
             self.assertEqual(result["windows"],again["windows"])
 
+    def test_planner_terms_locate_source_with_different_vocabulary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/"src";root.mkdir()
+            lines=["ordinary = 0"]*180
+            lines[159]="checkpoint_restore = True"
+            (root/"a.py").write_text("\n".join(lines)+"\n",encoding="utf-8")
+            repo=Repo(root);db=Path(tmp)/"history.sqlite"
+            store=SourceVersionStore(repo,db)
+            sid=store.capture()
+            result=knowledge_navigation(
+                repo,"Continue after interruption",snapshot_id=sid,version_db=db,
+                candidate_paths=["a.py"],candidate_queries={"a.py":"checkpoint restore"})
+            self.assertFalse(result["diagnostics"],result)
+            self.assertTrue(result["files_scanned"]["a.py"]["planner_query_used"])
+            self.assertTrue(any(w["start_line"]<=160<=w["end_line"]
+                                for w in result["windows"]))
+
+    def test_global_tree_leads_survive_full_primary_and_planner_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/"src";root.mkdir()
+            paths=[f"file_{i}.py" for i in range(12)]
+            extra="global_match.py"
+            for name in paths+[extra]:
+                (root/name).write_text("checkpoint = 1\n",encoding="utf-8")
+            repo=Repo(root);db=Path(tmp)/"history.sqlite"
+            tree=RepositoryKnowledgeTree(repo,db);sid=tree.store.capture()
+            tree.add_node(node_id="global",snapshot_id=sid,node_kind="file",trust_tier="T1",
+                          summary="checkpoint recovery",path=extra,start_line=1,end_line=1,
+                          status="source_bound",evidence=[{"path":extra,"start_line":1,"end_line":1}])
+            result=knowledge_navigation(repo,"checkpoint",snapshot_id=sid,version_db=db,
+                                        candidate_paths=paths)
+            self.assertFalse(result["diagnostics"],result)
+            self.assertEqual(set(result["files_scanned"]),set(paths+[extra]))
+            self.assertTrue(any(w["path"]==extra for w in result["windows"]))
+
     def test_file_summary_descends_to_children_not_file_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)/"src";root.mkdir()
