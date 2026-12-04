@@ -97,11 +97,12 @@ def knowledge_navigation(repo: Repo, question: str, *,
                          snapshot_id: int | None = None,
                          version_db: str | Path | None = None,
                          max_hits: int = 8,
-                         candidate_paths=None, per_file=3) -> dict:
+                         candidate_paths=None, per_file=3, candidate_queries=None) -> dict:
     tree=RepositoryKnowledgeTree(repo,version_db)
     sid=snapshot_id if snapshot_id is not None else tree.store.capture()
     diagnostics=[]
     terms=_words(question)
+    candidate_queries=candidate_queries if isinstance(candidate_queries,dict) else {}
     matches=tree.search_nodes(sid,question,limit=max_hits)
     paths=list(dict.fromkeys(p for p in (candidate_paths or ()) if isinstance(p,str)))[:12]
     # Global high-level matches can discover additional file scopes; do not
@@ -169,11 +170,16 @@ def knowledge_navigation(repo: Repo, question: str, *,
             if hashlib.sha256(recorded).digest()!=hashlib.sha256(live).digest():
                 raise ValueError("Snapshot/current source mismatch")
             lines=_decode(recorded).splitlines()
-            ranked,count=_rank_file(tree,root,lines,terms)
+            # Planner search terms are supplemental navigation hints scoped to
+            # the file they discovered; do not replace the original question.
+            hint=candidate_queries.get(path)
+            scoped_terms=terms | (_words(hint[:70]) if isinstance(hint,str) else set())
+            ranked,count=_rank_file(tree,root,lines,scoped_terms)
             scoped=distinct_windows([],ranked,per_file=per_file,max_windows=per_file)
             scored.extend(scoped)
             scanned[path]={"lines":len(lines),"segments_scanned":count,
-                           "root_tier":root["trust_tier"],"windows_selected":len(scoped)}
+                           "root_tier":root["trust_tier"],"windows_selected":len(scoped),
+                           "planner_query_used":bool(isinstance(hint,str) and hint.strip())}
             safe.append({k:root[k] for k in ("node_id","parent_id","node_kind","trust_tier",
                         "status","summary","path","start_line","end_line")})
         except (OSError,ValueError,KeyError,sqlite3.Error) as exc:
