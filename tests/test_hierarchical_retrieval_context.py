@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from codebase import Repo
-from context_inference import distinct_windows, source_units, synthesize, request
+from context_inference import distinct_windows, source_units, synthesize, request, reduce_findings
 from knowledge_investigation import knowledge_navigation
 from repository_knowledge_tree import RepositoryKnowledgeTree
 from source_versions import SourceVersionStore
@@ -38,6 +38,65 @@ class FakeOllama:
 
 
 class MultiWindowContextTests(unittest.TestCase):
+    def test_reduction_compacts_singleton_groups_and_covers_18_batches(self):
+        llm=FakeOllama()
+        # Long UTF-8 findings model the conservative estimator failing to
+        # fit pairs at 2048 context even though each finding fits alone.
+        findings=[{"text":"a.py:"+str(i)+" "+("điều kiện xử lý "*90)}
+                  for i in range(1,19)]
+        before=[dict(row) for row in findings]
+        def call(messages,**kwargs):
+            import re
+            refs=list(dict.fromkeys(re.findall(r"a\.py:\d+",messages[-1]["content"])))
+            return {"content":"Tổng hợp "+", ".join(refs)+"."}
+        with patch.object(llm,"call",side_effect=call):
+            result=reduce_findings(llm,"Explain workflow.",findings)
+        self.assertTrue(result["reduction_complete"],result)
+        self.assertEqual(result["represented_batch_ids"],list(range(1,19)))
+        self.assertEqual(findings,before)
+        self.assertTrue(any(x["stage"]=="compact" and x["status"]=="completed"
+                            for x in result["reduction_trace"]))
+        self.assertEqual(len(result["remaining_findings"]),1)
+        for i in range(1,19):
+            self.assertIn("a.py:"+str(i),result["answer"])
+
+    def test_reduction_retries_real_overflow_with_smaller_groups(self):
+        llm=FakeOllama()
+        findings=[{"text":"a.py:"+str(i)+" observed fact."} for i in range(1,7)]
+        def call(messages,**kwargs):
+            import re
+            groups=messages[-1]["content"].split("\n\n")
+            if len(groups)>2:
+                raise RuntimeError("Ollama returned HTTP 400: the prompt is longer than the context length currently available to the model")
+            refs=list(dict.fromkeys(re.findall(r"a\.py:\d+",messages[-1]["content"])))
+            return {"content":"Combined "+", ".join(refs)+"."}
+        with patch.object(llm,"call",side_effect=call):
+            result=reduce_findings(llm,"Explain workflow.",findings)
+        self.assertTrue(result["reduction_complete"],result)
+        self.assertGreater(result["overflow_retries"],0)
+        self.assertEqual(result["represented_batch_ids"],list(range(1,7)))
+
+    def test_reduction_empty_response_is_explicit_and_preserves_findings(self):
+        llm=FakeOllama()
+        findings=[{"text":"a.py:1 fact A."},{"text":"a.py:2 fact B."}]
+        with patch.object(llm,"call",return_value={"content":""}):
+            result=reduce_findings(llm,"Explain workflow.",findings)
+        self.assertFalse(result["reduction_complete"])
+        self.assertIn("unmerged-findings",result["reduction_reasons"])
+        self.assertEqual(result["represented_batch_ids"],[1,2])
+        self.assertEqual(len(result["remaining_findings"]),2)
+        self.assertIn("fact A",result["answer"])
+        self.assertIn("fact B",result["answer"])
+
+    def test_reduction_call_limit_keeps_unmerged_findings(self):
+        llm=FakeOllama(max_calls=0)
+        findings=[{"text":"a.py:1 fact A."},{"text":"a.py:2 fact B."}]
+        result=reduce_findings(llm,"Explain workflow.",findings)
+        self.assertFalse(result["reduction_complete"])
+        self.assertTrue(result["budget_exhausted"])
+        self.assertIn("call-budget-exhausted",result["reduction_reasons"])
+        self.assertEqual(result["represented_batch_ids"],[1,2])
+
     def test_distinct_same_file_windows_keep_primary_order(self):
         primary=[{"path":"a.py","start_line":1,"end_line":48},
                  {"path":"b.py","start_line":1,"end_line":48}]
