@@ -172,7 +172,7 @@ def ensure_semantic_embedding_index(project, intelligence_index, args, run_dir):
     Existing embeddings are reused and never overwritten. Non-semantic agent
     runs do not require Ollama embeddings. No benchmark gold data is consulted.
     """
-    agent_name=Path(args.agent).name.lower()
+    agent_name=Path(args.agent or ROOT / ('semantic_agent.py' if args.mode=='ai' else 'agent.py')).name.lower()
     if agent_name!='semantic_agent.py' or args.mode=='non-ai':
         return None
     configured=os.environ.get('LOCAL_CODE_AGENT_EMBEDDING_DB')
@@ -381,13 +381,19 @@ def machine_metrics(case, project, folder, stdout=''):
     metrics['answer_status'] = investigation.get('answer_status')
     metrics['answer_text'] = str(investigation.get('answer') or '')[:12000]
     metrics['machine_result_available'] = True
+    discovery=investigation.get('file_discovery') or {}
+    if 'source_scope_paths' in discovery:
+        metrics['source_scope_files']=len(discovery['source_scope_paths'])
+        metrics['secondary_scoped_files']=len(discovery.get('secondary_scoped_paths') or [])
     ctx=investigation.get('context_inference') or {}
     if ctx:
         metrics.update(context_partial=bool(ctx.get('partial')),
                        source_lines_planned=ctx.get('source_lines_planned'),
                        source_lines_analyzed=investigation.get('source_lines_analyzed'),
                        context_overflow_retries=ctx.get('overflow_retries'),
-                       source_batches=ctx.get('source_batches'))
+                       source_batches=ctx.get('source_batches'),
+                       reduction_complete=ctx.get('reduction_complete'),
+                       reduction_calls=ctx.get('reduction_calls'))
     return str(machine.get('status', 'unknown')), metrics
 
 
@@ -516,6 +522,10 @@ def save_report(run_dir, records, args, selected_count, cases=None):
                'source_lines_analyzed':sum(x.get('source_lines_analyzed') or 0 for x in records),
                'context_overflow_retries':sum(x.get('context_overflow_retries') or 0 for x in records),
                'source_batches':sum(x.get('source_batches') or 0 for x in records),
+               'source_scope_files':sum(x.get('source_scope_files') or 0 for x in records),
+               'secondary_scoped_files':sum(x.get('secondary_scoped_files') or 0 for x in records),
+               'reduction_completed_cases':sum(x.get('reduction_complete') is True for x in records),
+               'reduction_calls':sum(x.get('reduction_calls') or 0 for x in records),
                'cases_with_valid_evidence': with_evidence,
                'failed_or_timed_out': failed + missing,
                'elapsed_seconds_total': round(sum(times), 3),
@@ -674,7 +684,9 @@ def main(argv=None):
             'context_compaction':os.environ.get('LOCAL_CODE_AGENT_CONTEXT_COMPACTION','1'),
             'claim_audit':os.environ.get('LOCAL_CODE_AGENT_CLAIM_AUDIT','1'),
             'multiwindow':os.environ.get('LOCAL_CODE_AGENT_MULTIWINDOW_PREFETCH','1'),
-            'hierarchical_retrieval':os.environ.get('LOCAL_CODE_AGENT_TREE_RETRIEVAL','1')}
+            'hierarchical_retrieval':os.environ.get('LOCAL_CODE_AGENT_TREE_RETRIEVAL','1'),
+            'source_scope_max_files':12,
+            'version_guard':os.environ.get('LOCAL_CODE_AGENT_VERSION_GUARD','0')}
     cfgfile = run_dir / 'run_config.json'
     if cfgfile.is_file():
         previous_config=json.loads(cfgfile.read_text(encoding='utf-8'))
