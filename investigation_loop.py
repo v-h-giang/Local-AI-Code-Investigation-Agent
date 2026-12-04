@@ -611,7 +611,11 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
                 repo,question,version_db=version_history_db,
                 snapshot_id=version_guard_snapshot,max_hits=6,
                 candidate_paths=[c['path'] for c in candidates[:12]
-                                 if isinstance(c,dict) and isinstance(c.get('path'),str)])
+                                 if isinstance(c,dict) and isinstance(c.get('path'),str)],
+                candidate_queries={c['path']:c['planner_query'] for c in candidates[:12]
+                                   if isinstance(c,dict) and isinstance(c.get('path'),str)
+                                   and c.get('candidate_origin')=='qwen-plan-search'
+                                   and isinstance(c.get('planner_query'),str)})
             # Keep distinct regions from both search mechanisms; no 3000-char
             # competition between raw source windows.
             if context_mode:
