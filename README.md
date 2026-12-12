@@ -4,6 +4,31 @@
 
 **Language:** English · [Tiếng Việt](README-VN.md)
 
+
+## Ollama runtime configuration (Windows and Debian)
+
+The application stores the server prompt-cache limit in [ollama_runtime.json](ollama_runtime.json)
+(`ollama.prompt_cache_mib`, default **1024 MiB**). This is independent of the
+2048-token investigation context and the persistent Agent knowledge/call caches.
+
+- Windows: the existing `.\setup.ps1` applies the saved value to the current
+  process and User environment (use `-ProcessOnly` to avoid persistent writes;
+  `-OllamaMode Skip` leaves the Ollama environment untouched). Restart your own
+  Ollama server once after setup or a configuration change.
+- On either platform, `python ollama_runtime.py show` displays saved settings.
+  `python ollama_runtime.py serve` starts a foreground loopback Ollama server
+  with the saved cache setting. Quit your own existing server first if its
+  port is occupied. The launcher never stops another process or edits a service.
+- Keep the server window open while running the Agent. Verify the actual
+  llama.cpp runner cache limit in server output after loading the model.
+  `ollama ps` reports context and processor, not the prompt cache limit.
+  Older or different runner backends may not honor this environment setting.
+
+No administrator permissions or Windows power-policy changes are requested.
+Do not change corporate-managed settings to run benchmarks. Sleep can interrupt
+long experiments; individual cases and their recorded results remain distinct.
+
+
 ## V5.9 — Knowledge-guided file discovery
 
 The ordinary `architecture` / `investigate` commands now use a two-pass,
