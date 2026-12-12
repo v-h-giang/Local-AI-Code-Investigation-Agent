@@ -43,7 +43,9 @@ def main(argv=None):
                       'LOCAL_CODE_AGENT_TREE_RETRIEVAL',
                       'LOCAL_CODE_AGENT_CONTEXT_PACKING',
                       'LOCAL_CODE_AGENT_CONTEXT_COMPACTION',
-                      'LOCAL_CODE_AGENT_CLAIM_AUDIT')
+                      'LOCAL_CODE_AGENT_CLAIM_AUDIT',
+                      'LOCAL_CODE_AGENT_VERSION_GUARD',
+                      'LOCAL_CODE_AGENT_SEMANTIC_KNOWLEDGE')
     database = settings.semantic_db or os.environ.get('LOCAL_CODE_AGENT_EMBEDDING_DB')
     if database is None:
         raise SystemExit('Embedding DB is required: --semantic-db or LOCAL_CODE_AGENT_EMBEDDING_DB')
