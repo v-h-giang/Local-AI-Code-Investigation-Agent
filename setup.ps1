@@ -8,7 +8,8 @@ param(
     [switch]$RunTests,
     [ValidateSet('Auto','GPU','CPU','Skip')]
     [string]$OllamaMode = 'Auto',
-    [switch]$ProcessOnly
+    [switch]$ProcessOnly,
+    [switch]$PreserveAgentFeatureOverrides
 )
 
 $ErrorActionPreference = 'Stop'
@@ -201,14 +202,32 @@ try {
     else {
         Set-DefaultEnv -Name 'LOCAL_CODE_AGENT_EMBEDDING_DB' -Value $embeddingDirectory
     }
-    Set-DefaultEnv -Name 'LOCAL_CODE_AGENT_SEMANTIC_MODE' -Value 'dense'
     Set-DefaultEnv -Name 'LOCAL_CODE_AGENT_COMPRESSION_MODE' -Value 'structure_mmr'
     Set-DefaultEnv -Name 'LOCAL_CODE_AGENT_PREFETCH' -Value '1'
     Set-DefaultEnv -Name 'LOCAL_CODE_AGENT_SEMANTIC_MODEL' -Value 'qwen3-embedding:0.6b'
     Set-DefaultEnv -Name 'LOCAL_CODE_AGENT_SEMANTIC_DIMENSIONS' -Value '1024'
-    # Experimental features are opt-in to preserve the measured baseline.
-    Set-DefaultEnv -Name 'LOCAL_CODE_AGENT_CONTEXT_COMPACTION' -Value '0'
-    Set-DefaultEnv -Name 'LOCAL_CODE_AGENT_CLAIM_AUDIT' -Value '0'
+    # Apply current recommended settings, including migrating values from
+    # the old setup which defaulted Dense/compaction=0/claim audit=0.
+    # Explicit A/B users may preserve their environment instead.
+    $agentDefaults = [ordered]@{
+        LOCAL_CODE_AGENT_SEMANTIC_MODE = 'hybrid'
+        LOCAL_CODE_AGENT_CONTEXT_COMPACTION = '1'
+        LOCAL_CODE_AGENT_CLAIM_AUDIT = '1'
+        LOCAL_CODE_AGENT_MULTIWINDOW_PREFETCH = '1'
+        LOCAL_CODE_AGENT_TREE_RETRIEVAL = '1'
+        LOCAL_CODE_AGENT_CONTEXT_PACKING = '1'
+        LOCAL_CODE_AGENT_VERSION_GUARD = '1'
+        LOCAL_CODE_AGENT_SEMANTIC_KNOWLEDGE = '1'
+        LOCAL_CODE_AGENT_T3_MAX_CALLS = '16'
+    }
+    foreach ($entry in $agentDefaults.GetEnumerator()) {
+        if ($PreserveAgentFeatureOverrides) {
+            Set-DefaultEnv -Name $entry.Key -Value $entry.Value
+        }
+        else {
+            Set-RecommendedEnv -Name $entry.Key -Value $entry.Value
+        }
+    }
     Write-Host '[Setup] Semantic indexes are recreated from source when missing.'
     Write-Host '[Setup] Automatic embedding rebuild requires local Ollama and qwen3-embedding:0.6b.'
 
