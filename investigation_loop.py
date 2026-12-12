@@ -606,6 +606,19 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
             navigation_errors.append('Multi-window retrieval: '+str(exc)[:180])
     if os.environ.get('LOCAL_CODE_AGENT_TREE_RETRIEVAL','0')=='1':
         from knowledge_investigation import knowledge_navigation
+        from local_workflow import LocalCallBudget
+        semantic_llm=None
+        semantic_max_calls=0
+        if (context_mode and isinstance(llm,LocalCallBudget)
+                and os.environ.get('LOCAL_CODE_AGENT_SEMANTIC_KNOWLEDGE','1')=='1'):
+            # A cold knowledge build shares, rather than bypasses, the hard
+            # investigation budget. Preserve at least 3/4 of remaining calls
+            # for source verification and answer synthesis.
+            configured=int(os.environ.get('LOCAL_CODE_AGENT_T3_MAX_CALLS','16'))
+            if not 1<=configured<=5000:
+                raise ValueError('LOCAL_CODE_AGENT_T3_MAX_CALLS must be 1..5000')
+            semantic_llm=llm
+            semantic_max_calls=min(configured,max(0,(llm.max_calls-llm.calls_used)//4))
         try:
             tree_navigation=knowledge_navigation(
                 repo,question,version_db=version_history_db,
@@ -615,7 +628,8 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
                 candidate_queries={c['path']:c['planner_query'] for c in candidates[:12]
                                    if isinstance(c,dict) and isinstance(c.get('path'),str)
                                    and c.get('candidate_origin')=='qwen-plan-search'
-                                   and isinstance(c.get('planner_query'),str)})
+                                   and isinstance(c.get('planner_query'),str)},
+                semantic_llm=semantic_llm,semantic_max_calls=semantic_max_calls)
             # Keep distinct regions from both search mechanisms; no 3000-char
             # competition between raw source windows.
             if context_mode:
