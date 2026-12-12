@@ -6,6 +6,29 @@
 
 **Ngôn ngữ:** [English](README.md) · Tiếng Việt
 
+
+## Cấu hình Ollama trong ứng dụng (Windows và Debian)
+
+File [ollama_runtime.json](ollama_runtime.json) lưu parameter
+`ollama.prompt_cache_mib` (mặc định **1024 MiB**). Đây là ngân sách prompt cache
+của runner, không phải context 2048 token hoặc cache kiến thức của Agent.
+
+- Windows: chạy setup thông thường `.\setup.ps1` để áp dụng cấu hình cho
+  Process và User environment. `-ProcessOnly` không ghi User environment;
+  `-OllamaMode Skip` không sửa cấu hình Ollama. Khởi động lại Ollama của bạn
+  một lần sau khi đổi thiết lập server.
+- Windows/Debian: `python ollama_runtime.py show` hiển thị cấu hình đã lưu.
+  `python ollama_runtime.py serve` khởi động server loopback ở foreground
+  với cấu hình trong file. Nếu port đang được sử dụng, launcher báo lỗi,
+  không tự dừng tiến trình khác. Giữ cửa sổ server mở khi dùng Agent.
+- Kiểm tra giới hạn cache trong log runner sau khi model được load.
+  `ollama ps` chỉ xác nhận model, processor và context, không xác nhận
+  giới hạn prompt cache. Backend/phiên bản khác có thể không hỗ trợ biến này.
+
+Không yêu cầu Administrator, không thay đổi power policy hoặc service
+của máy công ty. Không cần nhập thủ công biến cache mỗi lần chạy.
+
+
 ## Mì ăn liền — một lệnh chính
 
 Mở PowerShell tại thư mục chứa `agent.py`, sau đó thay hai đường dẫn cho phù hợp:
