@@ -385,6 +385,14 @@ def machine_metrics(case, project, folder, stdout=''):
     if 'source_scope_paths' in discovery:
         metrics['source_scope_files']=len(discovery['source_scope_paths'])
         metrics['secondary_scoped_files']=len(discovery.get('secondary_scoped_paths') or [])
+    knowledge=(investigation.get('knowledge_tree_navigation') or {}).get('semantic_construction') or {}
+    if knowledge:
+        metrics['semantic_knowledge_enabled']=bool(knowledge.get('enabled'))
+        metrics['semantic_knowledge_complete_files']=knowledge.get('complete_files',0)
+        metrics['semantic_knowledge_llm_calls']=knowledge.get('llm_calls',0)
+        metrics['semantic_knowledge_cache_hits']=knowledge.get('cache_hits',0)
+        metrics['semantic_knowledge_source_lines']=sum(
+            row.get('source_lines_semantic') or 0 for row in (knowledge.get('files') or {}).values())
     ctx=investigation.get('context_inference') or {}
     if ctx:
         metrics.update(context_partial=bool(ctx.get('partial')),
@@ -687,6 +695,8 @@ def main(argv=None):
             'hierarchical_retrieval':os.environ.get('LOCAL_CODE_AGENT_TREE_RETRIEVAL','1'),
             'primary_and_planner_scope_max_files':12,
             'additional_tree_scope_max_files':4,
+            'semantic_knowledge':os.environ.get('LOCAL_CODE_AGENT_SEMANTIC_KNOWLEDGE','1'),
+            'semantic_knowledge_max_calls':os.environ.get('LOCAL_CODE_AGENT_T3_MAX_CALLS','16'),
             'version_guard':os.environ.get('LOCAL_CODE_AGENT_VERSION_GUARD','0')}
     cfgfile = run_dir / 'run_config.json'
     if cfgfile.is_file():
