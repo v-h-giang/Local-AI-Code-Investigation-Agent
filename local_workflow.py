@@ -75,10 +75,15 @@ class LocalCallBudget:
             if parsed.scheme != 'http' or parsed.hostname not in ('localhost','127.0.0.1','::1'):
                 raise ValueError('Only local loopback Ollama is permitted')
 
-    def call(self, messages, tools=False, num_predict=None, **kwargs):
-        key = digest({'version':2, 'model':self.model, 'ctx':self.num_ctx,
-                      'messages':messages, 'tools':tools, 'num_predict':num_predict,
-                      'kwargs':kwargs})
+    def call(self, messages, tools=False, num_predict=None, cache_namespace=None, **kwargs):
+        identity = {'version':2, 'model':self.model, 'ctx':self.num_ctx,
+                    'messages':messages, 'tools':tools, 'num_predict':num_predict,
+                    'kwargs':kwargs}
+        # Version-bound semantic construction supplies the actual model digest.
+        # Keep historical investigation cache keys unchanged for other callers.
+        if cache_namespace is not None:
+            identity['cache_namespace'] = cache_namespace
+        key = digest(identity)
         target = self.cache / (key + '.json')
         if self.resume and target.exists():
             try:
