@@ -93,11 +93,104 @@ def _rank_file(tree, root, lines, terms):
     return [x for _,x in ranked],len(segments)
 
 
+def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
+    """Progressively construct whole-file T3 in the existing version database.
+
+    Never consume more than the caller's reserved sub-budget. Incomplete
+    semantic construction leaves the ordinary source retrieval path available.
+    A file's strict revision is preferred only after its manifest is complete.
+    """
+    from hierarchical_knowledge import build_snapshot_tree, _safe_id
+    from knowledge_semantics import model_identity, SCHEMA
+    from model_context_budget import ModelContextBudget
+    from local_workflow import digest
+    result={"enabled":llm is not None,"max_calls":max_calls,"llm_calls":0,
+            "cache_hits":0,"files":{},"complete_files":0}
+    preferred={}
+    if llm is None:
+        return preferred,result
+    identity=model_identity(llm)
+    if not identity:
+        result["reason"]="installed-model-digest-unavailable"
+        return preferred,result
+    result["model_identity"]=identity
+    ctx=getattr(llm,"num_ctx",2048)
+    output=min(180,max(64,ctx//5))
+    budget=ModelContextBudget(num_ctx=ctx,num_predict=output,safety_tokens=min(128,ctx//8))
+    max_lines=48
+    with closing(sqlite3.connect(tree.path)) as conn:
+        for path in paths:
+            raw_row=conn.execute("SELECT sha256 FROM snapshot_files WHERE snapshot_id=? AND path=?",
+                                 (sid,path)).fetchone()
+            if raw_row is None:
+                result["files"][path]={"semantic_complete":False,"reason":"outside-snapshot"}
+                continue
+            entries=conn.execute("""SELECT entry_id,kind,name,start_line,end_line FROM source_index_entries
+                                  WHERE snapshot_id=? AND path=? ORDER BY entry_id""",(sid,path)).fetchall()
+            revision="auto-t3-"+digest({"schema":SCHEMA,"path":path,"model":identity,
+                        "context":ctx,"output":output,"safety":budget.safety_tokens,
+                        "max_lines":max_lines,"entries":entries})[:32]
+            key=_safe_id(revision)
+            node_id=f"k:{sid}:{key}:file:"+_safe_id(path)
+            manifest_table=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_tree_revisions'").fetchone()
+            published=manifest_table and conn.execute(
+                "SELECT complete FROM knowledge_tree_revisions WHERE snapshot_id=? AND revision_key=?",
+                (sid,key)).fetchone()
+            # Refresh queries in autocommit after builder writes.
+            if published and published[0]==1:
+                conn.row_factory=sqlite3.Row
+                row=conn.execute("SELECT * FROM knowledge_tree_nodes WHERE node_id=? AND trust_tier='T3'",(node_id,)).fetchone()
+                conn.row_factory=None
+                if row:
+                    preferred[path]=dict(row)
+                    result["files"][path]={"semantic_complete":True,"revision":revision,
+                        "source_lines_total":row["end_line"],"source_lines_semantic":row["end_line"],
+                        "llm_calls":0,"semantic_cache_hits":0,"reused_tree":True}
+                    result["complete_files"]+=1
+                    continue
+            remaining=max_calls-result["llm_calls"]
+            if remaining<=0:
+                result["files"][path]={"semantic_complete":False,"reason":"semantic-sub-budget"}
+                continue
+            before=getattr(llm,"calls_used",0)
+            try:
+                recorded=tree.store.read_raw(sid,path)
+                if recorded!=tree.store.repo._safe(path).read_bytes():
+                    raise ValueError("Snapshot/current source mismatch")
+                if not _decode(recorded).splitlines():
+                    result["files"][path]={"semantic_complete":False,"reason":"empty-source"}
+                    continue
+                built=build_snapshot_tree(tree.store.repo,sid,version_db=tree.path,
+                     revision=revision,max_lines=max_lines,paths=[path],llm=llm,
+                     context_budget=budget,max_llm_calls=remaining,model_identity=identity,
+                     require_complete=True)
+                result["llm_calls"]+=built["llm_calls"]
+                result["cache_hits"]+=built.get("semantic_cache_hits",0)
+                result["files"][path]={k:built.get(k) for k in (
+                    "semantic_complete","revision","source_lines_total","source_lines_semantic",
+                    "semantic_segments","semantic_incomplete_units","llm_calls","semantic_cache_hits")}
+                if built["semantic_complete"]:
+                    conn.row_factory=sqlite3.Row
+                    row=conn.execute("SELECT * FROM knowledge_tree_nodes WHERE node_id=? AND trust_tier='T3'",(node_id,)).fetchone()
+                    conn.row_factory=None
+                    if row:
+                        preferred[path]=dict(row)
+                        result["complete_files"]+=1
+            except (ValueError,TypeError,RuntimeError,OSError,sqlite3.Error) as exc:
+                # This is knowledge enrichment, not the source-evidence
+                # investigation itself. Report incomplete construction separately.
+                actual=max(0,getattr(llm,"calls_used",before)-before)
+                result["llm_calls"]+=actual
+                result["files"][path]={"semantic_complete":False,"reason":str(exc)[:240]}
+    return preferred,result
+
+
 def knowledge_navigation(repo: Repo, question: str, *,
                          snapshot_id: int | None = None,
                          version_db: str | Path | None = None,
                          max_hits: int = 8,
-                         candidate_paths=None, per_file=3, candidate_queries=None) -> dict:
+                         candidate_paths=None, per_file=3, candidate_queries=None,
+                         semantic_llm=None, semantic_max_calls=0) -> dict:
     tree=RepositoryKnowledgeTree(repo,version_db)
     sid=snapshot_id if snapshot_id is not None else tree.store.capture()
     diagnostics=[]
@@ -154,6 +247,9 @@ def knowledge_navigation(repo: Repo, question: str, *,
             except (OSError,ValueError,RuntimeError,sqlite3.Error) as exc:
                 diagnostics.append({"stage":"tree-build","error":str(exc)[:160]})
             roots=_file_roots(tree,sid,paths)
+    preferred,semantic_construction=enrich_candidate_knowledge(
+        tree,sid,paths,semantic_llm,semantic_max_calls)
+    roots.update(preferred)
     # Also support explicitly imported segment nodes with no parent file.
     for node in matches:
         path=node.get("path")
@@ -193,6 +289,7 @@ def knowledge_navigation(repo: Repo, question: str, *,
         node.update(navigation_only=True,verified_semantic_claim=False,read_source_available=True)
     return {"snapshot_id":sid,"nodes":safe,"source_read_actions":actions,
             "windows":windows,"files_scanned":scanned,"diagnostics":diagnostics,
+            "semantic_construction":semantic_construction,
             "citations":[],"fallback_required":not bool(actions),
             "note":"Descendant summaries and raw lexical matches guide source selection; "
                    "only current source read by inference is evidence."}
