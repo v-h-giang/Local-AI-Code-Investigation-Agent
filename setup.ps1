@@ -156,6 +156,15 @@ function Configure-OllamaEnvironment {
     else {
         $defaultContext = '8192'
     }
+    # Application-owned version-controlled prompt cache setting (MiB).
+    # This is a server startup setting, not a per-request num_ctx option.
+    $runtime = Get-Content -LiteralPath (Join-Path $repoRoot 'ollama_runtime.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $cache = $runtime.ollama.prompt_cache_mib
+    if ($runtime.schema_version -ne 1 -or ($cache -isnot [int] -and $cache -isnot [long]) -or $cache -lt 1 -or $cache -gt 65536) {
+        throw 'Invalid ollama_runtime.json: prompt_cache_mib must be a positive integer in 1..65536.'
+    }
+    Set-RecommendedEnv -Name 'LLAMA_ARG_CACHE_RAM' -Value ([string]$cache)
+    Write-Host '[Setup] Prompt cache budget comes from ollama_runtime.json. Restart your Ollama server once to apply it; existing server is not stopped.'
     Set-DefaultEnv -Name 'OLLAMA_CONTEXT_LENGTH' -Value $defaultContext
     Set-DefaultEnv -Name 'OLLAMA_NUM_PARALLEL' -Value '1'
     Set-DefaultEnv -Name 'OLLAMA_MAX_LOADED_MODELS' -Value '1'
@@ -330,7 +339,10 @@ try {
     Write-Host '  ollama pull qwen3-embedding:0.6b   # required once for automatic embedding recovery'
     Write-Host 'Optional activation: .\.venv\Scripts\Activate.ps1'
     Write-Host 'Backend override examples: .\setup.ps1 -OllamaMode CPU | .\setup.ps1 -OllamaMode GPU'
-    Write-Host 'Restart Ollama after changing backend. ollama ps verifies actual CPU/GPU use.'
+    Write-Host 'Restart your own Ollama after changing server settings. ollama ps verifies CPU/GPU and context, not prompt cache.'
+    Write-Host '  .\.venv\Scripts\python.exe ollama_runtime.py show'
+    Write-Host '  .\.venv\Scripts\python.exe ollama_runtime.py serve  # optional foreground launcher; quit your existing server first'
+    Write-Host 'The launcher reads ollama_runtime.json; no manual cache environment commands are needed.'
     Write-Host 'To install the local embedding model once: .\setup.ps1 -PullEmbeddingModel'
 }
 finally {
