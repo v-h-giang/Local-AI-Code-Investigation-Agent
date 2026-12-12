@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "ollama": {
+    "prompt_cache_mib": 1024
+  }
+}
