@@ -117,6 +117,15 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
     if llm is not None:
         manifest_configuration.update(semantic_schema=SCHEMA,model_identity=model_identity,
                                       require_complete=require_complete)
+    if require_complete:
+        # A completed immutable semantic revision is independent of how
+        # many calls a later invocation is allowed to spend constructing it.
+        manifest_configuration.pop("max_llm_calls")
+        manifest_configuration["safety_tokens"]=context_budget.safety_tokens
+        manifest_configuration["count_kind"]=context_budget.kind
+        manifest_configuration["partitions"]=[
+            (path,[(p.start_line,p.end_line,p.symbol_hints) for p in partitioned[path]],grouped[path])
+            for path in files]
     signature=hashlib.sha256(json.dumps(
         manifest_configuration,sort_keys=True,ensure_ascii=False
         ).encode("utf-8")).hexdigest()
@@ -254,6 +263,23 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         root_items,"repository"+(" (selected files only)" if partial else ""),root_fallback,"project",
         children_complete=bool(modules) and all(module_tiers[m]=="T3" for m in modules),
         scope=digest(sorted(file_hashes.items())))
+    if partial and semantic is not None:
+        # A scoped module/project summary must never be advertised as a
+        # summary of files that were not processed.
+        marker="Selected-file scope only: "
+        if root_tier=="T3":
+            if len(marker)+len(root_summary)>summary_chars:
+                incomplete.append({"stage":"project","unit":"repository","reason":"scope-marker-storage-limit"})
+                root_tier="T1"
+            else:
+                root_summary=marker+root_summary
+        for module in modules:
+            if module_tiers[module]=="T3":
+                if len(marker)+len(module_summaries[module])>summary_chars:
+                    incomplete.append({"stage":"module","unit":module,"reason":"scope-marker-storage-limit"})
+                    module_tiers[module]="T1"
+                else:
+                    module_summaries[module]=marker+module_summaries[module]
     if semantic is not None:
         counter["llm_calls"]=semantic.calls
         counter["semantic_cache_hits"]=semantic.cache_hits
