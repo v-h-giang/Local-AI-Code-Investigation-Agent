@@ -155,6 +155,16 @@ class HistoricalFeedback:
                 "unchanged":unchanged,"unresolved":pending,
                 "semantic_verification":False}
 
+    def compare_latest(self, target_snapshot: int) -> dict:
+        """Compare the latest earlier snapshot with published semantic knowledge."""
+        with closing(sqlite3.connect(self.db)) as con:
+            previous=con.execute("""SELECT MAX(snapshot_id) FROM knowledge_tree_nodes
+                WHERE snapshot_id<? AND trust_tier='T3'""",(target_snapshot,)).fetchone()[0]
+        if previous is None:
+            return {"target_snapshot":target_snapshot,"source_snapshot":None,
+                    "semantic_verification":False,"created":0,"reason":"no-earlier-published-T3"}
+        return self.compare(previous,target_snapshot)
+
     def trace(self, conflict_id: str) -> dict:
         """T3 -> T2 -> T1 -> T0 diagnostic trail, without asserting semantics."""
         with closing(sqlite3.connect(self.db)) as con:
