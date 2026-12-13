@@ -17,9 +17,9 @@ import sqlite3
 from codebase import Repo
 from model_context_budget import ModelContextBudget
 from repository_knowledge_tree import RepositoryKnowledgeTree
-from source_partitions import partition_snapshot
+from source_partitions import partition_snapshot, semantic_snapshot_structure
 from source_versions import _decode
-from knowledge_semantics import SemanticCalls, summarize_unit, SCHEMA
+from knowledge_semantics import SemanticCalls, summarize_unit, stage_segment, SCHEMA
 from local_workflow import digest
 
 
@@ -83,6 +83,10 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
     grouped={}
     with closing(sqlite3.connect(store.db_path)) as symbols_db:
         for path in files:
+            if require_complete:
+                partitioned[path],grouped[path]=semantic_snapshot_structure(
+                    store,snapshot_id,path,max_lines=max_lines,budget=context_budget)
+                continue
             partitioned[path]=partition_snapshot(store,snapshot_id,path,max_lines=max_lines)
             grouped[path]=[
                 {"entry_id":entry,"kind":kind,"name":name,
@@ -207,6 +211,9 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
             summary,tier=try_llm(part.numbered_text.split("\n"),title,
                                   deterministic[:summary_chars],"segment",
                                   scope=digest(part.numbered_text))
+            if require_complete and model_identity and tier=="T3":
+                stage_segment(store.db_path,snapshot_id,revision,path,
+                              part.start_line,part.end_line,summary)
             rendered.append((part,summary,tier,evidence))
         segments[path]=rendered
         groups=[]
@@ -219,10 +226,13 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
             fallback=_excerpt(
                 f"{group['kind']} {group['name']} ({lo}-{hi})\n"+group_input,
                 summary_chars) or group["name"][:summary_chars]
-            group_summary,group_tier=try_llm(
-                group_items,f"{path} {group['kind']} {group['name']} ({lo}-{hi})",fallback,"group",
-                children_complete=bool(contained) and all(t=="T3" for _,_,t in contained),
-                scope=digest([p.numbered_text for p,_,_ in contained]))
+            if require_complete and len(contained)==1 and contained[0][0].start_line==lo and contained[0][0].end_line==hi and contained[0][2]=="T3":
+                group_summary,group_tier=contained[0][1],"T3"
+            else:
+                group_summary,group_tier=try_llm(
+                    group_items,f"{path} {group['kind']} {group['name']} ({lo}-{hi})",fallback,"group",
+                    children_complete=bool(contained) and all(t=="T3" for _,_,t in contained),
+                    scope=digest([p.numbered_text for p,_,_ in contained]))
             groups.append((group,group_summary,group_tier))
         group_summaries[path]=groups
         child_items=[f"{part.start_line}-{part.end_line}: {summary}"
@@ -231,10 +241,13 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         # Every leaf is included exactly once. Group summaries are useful
         # additional navigation nodes, not a replacement for any leaf.
         fallback=_excerpt(child_summaries,summary_chars) or ("File "+path)[:summary_chars]
-        summaries[path],file_tiers[path]=try_llm(
-            child_items,"file "+path,fallback,"file",
-            children_complete=bool(rendered) and all(t=="T3" for _,_,t,_ in rendered),
-            scope=file_hashes[path])
+        if require_complete and len(rendered)==1 and rendered[0][2]=="T3":
+            summaries[path],file_tiers[path]=rendered[0][1],"T3"
+        else:
+            summaries[path],file_tiers[path]=try_llm(
+                child_items,"file "+path,fallback,"file",
+                children_complete=bool(rendered) and all(t=="T3" for _,_,t,_ in rendered),
+                scope=file_hashes[path])
     module_summaries={}
     module_tiers={}
     module_evidence={}
@@ -245,10 +258,13 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         child_summaries="\n".join(module_items)
         fallback=_excerpt("Module "+module+"\n"+child_summaries,
                           summary_chars) or ("Module "+module)
-        module_summaries[module],module_tiers[module]=try_llm(
-            module_items,"module "+module+(" (selected files only)" if partial else ""),fallback,"module",
-            children_complete=bool(selected) and all(file_tiers[p]=="T3" for p in selected),
-            scope=digest([(p,file_hashes[p]) for p in selected]))
+        if require_complete and len(selected)==1 and file_tiers[selected[0]]=="T3":
+            module_summaries[module],module_tiers[module]=module_items[0],"T3"
+        else:
+            module_summaries[module],module_tiers[module]=try_llm(
+                module_items,"module "+module+(" (selected files only)" if partial else ""),fallback,"module",
+                children_complete=bool(selected) and all(file_tiers[p]=="T3" for p in selected),
+                scope=digest([(p,file_hashes[p]) for p in selected]))
         module_evidence[module]=[
             {"path":path,"start_line":1,"end_line":
              len(_decode(store.read_raw(snapshot_id,path)).splitlines())}
@@ -259,10 +275,13 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
     root_fallback=_excerpt("Repository snapshot "+str(snapshot_id)+
                            "\nSource files: "+str(len(files)),summary_chars)
     root_items=[f"{name}: {value}" for name,value in module_summaries.items()]
-    root_summary,root_tier=try_llm(
-        root_items,"repository"+(" (selected files only)" if partial else ""),root_fallback,"project",
-        children_complete=bool(modules) and all(module_tiers[m]=="T3" for m in modules),
-        scope=digest(sorted(file_hashes.items())))
+    if require_complete and len(modules)==1 and module_tiers[modules[0]]=="T3":
+        root_summary,root_tier=root_items[0],"T3"
+    else:
+        root_summary,root_tier=try_llm(
+            root_items,"repository"+(" (selected files only)" if partial else ""),root_fallback,"project",
+            children_complete=bool(modules) and all(module_tiers[m]=="T3" for m in modules),
+            scope=digest(sorted(file_hashes.items())))
     if partial and semantic is not None:
         # A scoped module/project summary must never be advertised as a
         # summary of files that were not processed.
@@ -331,17 +350,22 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                       "parent_id":module_ids[module],"path":path,
                       "start_line":1,"end_line":len(lines),"evidence":evidence})
         group_parents=[]
-        for group,group_summary,group_tier in group_summaries[path]:
+        for group,group_summary,group_tier in sorted(group_summaries[path],
+                key=lambda row:(row[0]["start_line"],-row[0]["end_line"],row[0]["entry_id"])):
             group_id=prefix+"group:"+_safe_id(path+":"+group["entry_id"])
+            lo,hi=group["start_line"],group["end_line"]
+            enclosing=sorted((b-a,parent) for parent,a,b in group_parents
+                             if a<=lo<=hi<=b and (a,b)!=(lo,hi))
+            parent_id=enclosing[0][1] if enclosing else file_id
             specs.append({
                 "node_id":group_id,"snapshot_id":snapshot_id,
                 "node_kind":group["kind"],"trust_tier":group_tier,
                 "status":"source_bound","summary":group_summary,
-                "parent_id":file_id,"path":path,
+                "parent_id":parent_id,"path":path,
                 "start_line":group["start_line"],"end_line":group["end_line"],
                 "evidence":[{"path":path,"start_line":group["start_line"],
                              "end_line":group["end_line"],
-                             "index_entry_id":group["entry_id"]}]})
+                             "index_entry_id":group.get("index_entry_id",group["entry_id"])}]})
             group_parents.append((group_id,group["start_line"],group["end_line"]))
         for part,summary,tier,refs in segments[path]:
             containing=sorted(
