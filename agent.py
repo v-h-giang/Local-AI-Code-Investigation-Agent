@@ -327,17 +327,23 @@ def main(argv=None):
                     # Optional old-knowledge-vs-current-source review.
                     # Historical A is never promoted to source evidence for B.
                     import os
-                    if (os.environ.get('LOCAL_CODE_AGENT_KNOWLEDGE_FEEDBACK','0')=='1'
-                            and source_context
-                            and source_context.get('version_history')):
+                    if os.environ.get('LOCAL_CODE_AGENT_KNOWLEDGE_FEEDBACK','0')=='1':
                         from historical_feedback import HistoricalFeedback
                         version_db=os.environ.get('LOCAL_CODE_AGENT_VERSION_DB') or None
-                        reviewer=HistoricalFeedback(repo,version_db)
-                        new_id=source_context['version_history']['snapshot_id']
-                        base_id=reviewer.store.baseline_id()
-                        if base_id is not None and base_id!=new_id:
-                            reviewer.compare(base_id,new_id)
-                        result['investigation_feedback']=reviewer.feedback(new_id)
+                        current=(result.get('knowledge_tree_navigation') or {}).get('snapshot_id')
+                        if current is None:
+                            current=((source_context or {}).get('version_history') or {}).get('snapshot_id')
+                        if current is not None:
+                            import sqlite3
+                            try:
+                                reviewer=HistoricalFeedback(repo,version_db)
+                                comparison=reviewer.compare_latest(current)
+                                result['investigation_feedback']=reviewer.feedback(current)
+                                result['investigation_feedback']['comparison']=comparison
+                            except (OSError,ValueError,RuntimeError,sqlite3.Error) as exc:
+                                result['investigation_feedback']={
+                                    'target_snapshot':current,'semantic_verification':False,
+                                    'error':str(exc)[:240]}
                     if os.environ.get('LOCAL_CODE_AGENT_SEMANTIC_CITATION_REVIEW','0')=='1':
                         from semantic_citation_review import review_claims
                         from source_versions import SourceVersionStore
