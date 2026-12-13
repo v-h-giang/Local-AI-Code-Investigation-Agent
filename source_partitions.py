@@ -76,3 +76,75 @@ def partition_snapshot(store: SourceVersionStore, snapshot_id: int, path: str,
     return partition_source_text(path,snapshot_id,
                                  _decode(store.read_raw(snapshot_id,path)),
                                  index_entries=entries,max_lines=max_lines)
+
+
+def semantic_snapshot_structure(store: SourceVersionStore, snapshot_id: int, path: str,
+                                *, max_lines: int = 96, budget=None):
+    """Derive semantic ranges from frozen source, preserving old index records.
+
+    Python AST gives full definitions even for snapshots archived by the old
+    declaration-only index. Other languages use validated full symbol ranges
+    where available; declaration-only hints do not split off single lines.
+    No guessed function ends, no edits to archived T1 coordinates.
+    """
+    import ast
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    raw = _decode(store.read_raw(snapshot_id, path))
+    lines = raw.splitlines()
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        rows = conn.execute("""SELECT entry_id,kind,name,start_line,end_line
+            FROM source_index_entries WHERE snapshot_id=? AND path=?
+            ORDER BY start_line,end_line,entry_id""", (snapshot_id,path)).fetchall()
+    kinds = {"function","method","subroutine","class","program","interface"}
+    groups = [{"entry_id":entry,"index_entry_id":entry,"kind":kind,"name":name,
+               "start_line":lo,"end_line":hi}
+              for entry,kind,name,lo,hi in rows
+              if kind in kinds and 1 <= lo < hi <= len(lines)]
+    if Path(path).suffix.lower() in (".py",".pyi"):
+        try:
+            parsed = ast.parse(raw)
+        except (SyntaxError,ValueError,UnicodeError):
+            parsed = None
+        if parsed is not None:
+            indexed={(kind,name,lo,hi):entry for entry,kind,name,lo,hi in rows}
+            groups=[]
+            for node in ast.walk(parsed):
+                if not isinstance(node,(ast.ClassDef,ast.FunctionDef,ast.AsyncFunctionDef)):
+                    continue
+                kind="class" if isinstance(node,ast.ClassDef) else "function"
+                lo,hi=node.lineno,node.end_lineno or node.lineno
+                # The AST start is the definition; decorators remain covered
+                # by other lossless segments, not claimed as part of this range.
+                entry=indexed.get((kind,node.name,lo,hi))
+                groups.append({"entry_id":entry or f"ast:{kind}:{node.name}:{lo}:{hi}",
+                               "index_entry_id":entry or "",
+                               "kind":kind,"name":node.name,
+                               "start_line":lo,"end_line":hi})
+    groups.sort(key=lambda g:(g["start_line"],-g["end_line"],g["entry_id"]))
+    # Actual one-line definitions still have real scope, but isolated lexical
+    # declaration rows from older non-Python indexes are just hints.
+    parts=partition_source_text(path,snapshot_id,raw,index_entries=groups,max_lines=max_lines)
+    if budget is not None:
+        from knowledge_semantics import SYSTEM
+        bounded=[]
+        for part in parts:
+            start=part.start_line
+            while start<=part.end_line:
+                end=start
+                while end<part.end_line:
+                    proposed=end+1
+                    numbered="\n".join(f"{i} | {lines[i-1]}" for i in range(start,proposed+1))
+                    instruction=SYSTEM+"\nSummarize "+path+f":{start}-{proposed}"+". Return concise factual knowledge.\n"
+                    if budget.fit(numbered,instruction=instruction).truncated:
+                        break
+                    end=proposed
+                # An oversized single line is retained and explicitly rejected
+                # by semantic inference, not silently dropped.
+                bounded.append(SourcePartition(path,snapshot_id,start,end,
+                    "\n".join(lines[start-1:end]),part.symbol_hints))
+                start=end+1
+        parts=bounded
+    return parts,groups
