@@ -401,7 +401,9 @@ def machine_metrics(case, project, folder, stdout=''):
                        context_overflow_retries=ctx.get('overflow_retries'),
                        source_batches=ctx.get('source_batches'),
                        reduction_complete=ctx.get('reduction_complete'),
-                       reduction_calls=ctx.get('reduction_calls'))
+                       reduction_calls=ctx.get('reduction_calls'),
+                       semantic_hint_batches=ctx.get('semantic_hint_batches',0),
+                       semantic_hint_nodes_used=len(ctx.get('semantic_hint_nodes_used') or []))
     return str(machine.get('status', 'unknown')), metrics
 
 
@@ -534,6 +536,13 @@ def save_report(run_dir, records, args, selected_count, cases=None):
                'secondary_scoped_files':sum(x.get('secondary_scoped_files') or 0 for x in records),
                'reduction_completed_cases':sum(x.get('reduction_complete') is True for x in records),
                'reduction_calls':sum(x.get('reduction_calls') or 0 for x in records),
+               'semantic_knowledge_measured_cases':sum('semantic_knowledge_enabled' in x for x in records),
+               'semantic_knowledge_complete_files':sum(x.get('semantic_knowledge_complete_files') or 0 for x in records),
+               'semantic_knowledge_llm_calls':sum(x.get('semantic_knowledge_llm_calls') or 0 for x in records),
+               'semantic_knowledge_cache_hits':sum(x.get('semantic_knowledge_cache_hits') or 0 for x in records),
+               'semantic_knowledge_source_lines':sum(x.get('semantic_knowledge_source_lines') or 0 for x in records),
+               'semantic_hint_batches':sum(x.get('semantic_hint_batches') or 0 for x in records),
+               'semantic_hint_nodes_used':sum(x.get('semantic_hint_nodes_used') or 0 for x in records),
                'cases_with_valid_evidence': with_evidence,
                'failed_or_timed_out': failed + missing,
                'elapsed_seconds_total': round(sum(times), 3),
@@ -697,6 +706,7 @@ def main(argv=None):
             'additional_tree_scope_max_files':4,
             'semantic_knowledge':os.environ.get('LOCAL_CODE_AGENT_SEMANTIC_KNOWLEDGE','1'),
             'semantic_knowledge_max_calls':os.environ.get('LOCAL_CODE_AGENT_T3_MAX_CALLS','16'),
+            'knowledge_feedback':os.environ.get('LOCAL_CODE_AGENT_KNOWLEDGE_FEEDBACK','1'),
             'version_guard':os.environ.get('LOCAL_CODE_AGENT_VERSION_GUARD','0')}
     cfgfile = run_dir / 'run_config.json'
     if cfgfile.is_file():
