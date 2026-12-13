@@ -218,6 +218,7 @@ try {
         LOCAL_CODE_AGENT_CONTEXT_PACKING = '1'
         LOCAL_CODE_AGENT_VERSION_GUARD = '1'
         LOCAL_CODE_AGENT_SEMANTIC_KNOWLEDGE = '1'
+        LOCAL_CODE_AGENT_KNOWLEDGE_FEEDBACK = '1'
         LOCAL_CODE_AGENT_T3_MAX_CALLS = '16'
     }
     foreach ($entry in $agentDefaults.GetEnumerator()) {
