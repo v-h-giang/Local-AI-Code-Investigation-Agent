@@ -56,10 +56,11 @@ def _descendants(tree, root):
         stack.extend(reversed(tree.children(node["node_id"])))
 
 
-def _rank_file(tree, root, lines, terms):
+def _rank_file(tree, root, lines, terms, semantic_segments=()):
     """Exhaustively inspect all descendant segment ranges, not only a top FTS hit."""
     nodes=list(_descendants(tree,root))
     segments=[n for n in nodes if n["node_kind"]=="segment"]
+    segments.extend(semantic_segments)
     # A manually imported node may not have children. Partition its range
     # instead of always selecting its first lines.
     if not segments:
@@ -103,6 +104,8 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
     from hierarchical_knowledge import build_snapshot_tree, _safe_id
     from knowledge_semantics import model_identity, SCHEMA
     from model_context_budget import ModelContextBudget
+    from context_inference import estimate
+    from semantic_retrieval import source_file_role
     from local_workflow import digest
     result={"enabled":llm is not None,"max_calls":max_calls,"llm_calls":0,
             "cache_hits":0,"files":{},"complete_files":0}
@@ -116,8 +119,16 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
     result["model_identity"]=identity
     ctx=getattr(llm,"num_ctx",2048)
     output=min(180,max(64,ctx//5))
-    budget=ModelContextBudget(num_ctx=ctx,num_predict=output,safety_tokens=min(128,ctx//8))
-    max_lines=48
+    class SemanticBudget(ModelContextBudget):
+        @property
+        def kind(self):
+            return "heuristic-utf8-bytes-div2-with-overflow-bisection"
+    budget=SemanticBudget(num_ctx=ctx,num_predict=output,
+                          safety_tokens=min(192,ctx//8),token_counter=estimate)
+    max_lines=96
+    # Learn implementation before supporting examples at equal scope. This
+    # is only construction order, not a change to the P1.5 source ranking.
+    paths=sorted(paths,key=lambda p:source_file_role(p)!="implementation")
     with closing(sqlite3.connect(tree.path)) as conn:
         for path in paths:
             raw_row=conn.execute("SELECT sha256 FROM snapshot_files WHERE snapshot_id=? AND path=?",
@@ -129,7 +140,7 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
                                   WHERE snapshot_id=? AND path=? ORDER BY entry_id""",(sid,path)).fetchall()
             revision="auto-t3-"+digest({"schema":SCHEMA,"path":path,"model":identity,
                         "context":ctx,"output":output,"safety":budget.safety_tokens,
-                        "max_lines":max_lines,"entries":entries})[:32]
+                        "max_lines":max_lines,"count_kind":budget.kind,"entries":entries})[:32]
             key=_safe_id(revision)
             node_id=f"k:{sid}:{key}:file:"+_safe_id(path)
             manifest_table=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_tree_revisions'").fetchone()
@@ -150,7 +161,7 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
                     continue
             remaining=max_calls-result["llm_calls"]
             if remaining<=0:
-                result["files"][path]={"semantic_complete":False,"reason":"semantic-sub-budget"}
+                result["files"][path]={"semantic_complete":False,"revision":revision,"reason":"semantic-sub-budget"}
                 continue
             before=getattr(llm,"calls_used",0)
             try:
@@ -181,7 +192,7 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
                 # investigation itself. Report incomplete construction separately.
                 actual=max(0,getattr(llm,"calls_used",before)-before)
                 result["llm_calls"]+=actual
-                result["files"][path]={"semantic_complete":False,"reason":str(exc)[:240]}
+                result["files"][path]={"semantic_complete":False,"revision":revision,"reason":str(exc)[:240]}
     return preferred,result
 
 
@@ -258,6 +269,8 @@ def knowledge_navigation(repo: Repo, question: str, *,
     scored=[]
     scanned={}
     safe=[]
+    semantic_hints=[]
+    from knowledge_semantics import staged_segments
     for path in paths:
         root=roots.get(path)
         if root is None:
@@ -272,12 +285,29 @@ def knowledge_navigation(repo: Repo, question: str, *,
             # the file they discovered; do not replace the original question.
             hint=candidate_queries.get(path)
             scoped_terms=terms | (_words(hint[:70]) if isinstance(hint,str) else set())
-            ranked,count=_rank_file(tree,root,lines,scoped_terms)
+            construction=semantic_construction["files"].get(path,{})
+            revision=construction.get("revision")
+            staged=staged_segments(tree.path,sid,revision,path) if revision and path not in preferred else []
+            ranked,count=_rank_file(tree,root,lines,scoped_terms,staged)
+            # A completed file and its descendants, or completed staged
+            # segments of an unfinished file, are available for reasoning.
+            # Only current snapshot and current semantic revision qualify.
+            learned=([n for n in _descendants(tree,preferred[path])
+                      if n["trust_tier"]=="T3"] if path in preferred else staged)
+            for n in learned:
+                if not n.get("summary") or not n.get("path"):
+                    continue
+                semantic_hints.append({k:n.get(k) for k in
+                    ("node_id","path","start_line","end_line","summary","node_kind")})
+            if staged:
+                construction["staged_segments"]=len(staged)
+                construction["source_lines_semantic"]=sum(n["end_line"]-n["start_line"]+1 for n in staged)
             scoped=distinct_windows([],ranked,per_file=per_file,max_windows=per_file)
             scored.extend(scoped)
             scanned[path]={"lines":len(lines),"segments_scanned":count,
                            "root_tier":root["trust_tier"],"windows_selected":len(scoped),
-                           "planner_query_used":bool(isinstance(hint,str) and hint.strip())}
+                           "planner_query_used":bool(isinstance(hint,str) and hint.strip()),
+                           "semantic_hint_nodes":len(learned)}
             safe.append({k:root[k] for k in ("node_id","parent_id","node_kind","trust_tier",
                         "status","summary","path","start_line","end_line")})
         except (OSError,ValueError,KeyError,sqlite3.Error) as exc:
@@ -290,6 +320,7 @@ def knowledge_navigation(repo: Repo, question: str, *,
     return {"snapshot_id":sid,"nodes":safe,"source_read_actions":actions,
             "windows":windows,"files_scanned":scanned,"diagnostics":diagnostics,
             "semantic_construction":semantic_construction,
+            "semantic_hints":semantic_hints,
             "citations":[],"fallback_required":not bool(actions),
             "note":"Descendant summaries and raw lexical matches guide source selection; "
                    "only current source read by inference is evidence."}
