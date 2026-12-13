@@ -1,0 +1,144 @@
+"""Focused regression for T06/T07/T10 and A/B semantic reasoning."""
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from codebase import Repo
+from code_intelligence import build_intelligence
+from context_inference import synthesize
+from hierarchical_knowledge import build_snapshot_tree
+from historical_feedback import HistoricalFeedback
+from knowledge_investigation import knowledge_navigation
+from knowledge_semantics import staged_segments
+from model_context_budget import ModelContextBudget
+from repository_knowledge_tree import RepositoryKnowledgeTree
+from source_partitions import semantic_snapshot_structure
+from source_versions import SourceVersionStore
+
+
+class Model:
+    model="fake"
+    num_ctx=2048
+    def __init__(self):
+        self.prompts=[]
+    def call(self,messages,**kwargs):
+        prompt=messages[-1]["content"]
+        self.prompts.append(prompt)
+        if "Prior T3 knowledge" in prompt:
+            return {"content":"Verified current implementation: logic.py:2. Unknown logic.py:999."}
+        return {"content":"This code implements checkpoint recovery and aggregation."}
+
+
+class SemanticReasoningTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root=Path(tmp.name)/"src"
+        root.mkdir()
+        self.file=root/"logic.py"
+        self.file.write_text("class Worker:\n    def run(self):\n        x = 1\n        return x\n\nasync def aggregate(values):\n    return sum(values)\n",encoding="utf-8")
+        self.repo=Repo(root)
+        self.db=Path(tmp.name)/"history.sqlite"
+        self.out=Path(tmp.name)/"out"
+        self.store=SourceVersionStore(self.repo,self.db)
+        self.sid=self.store.capture()
+        self.model=Model()
+        self.budget=ModelContextBudget(num_ctx=2048,num_predict=128,
+                                      safety_tokens=64,token_counter=lambda s:len(s)//3)
+
+    def test_ast_index_has_complete_class_and_function_ranges(self):
+        result=build_intelligence(self.repo,self.out,verbose=False)
+        with closing(sqlite3.connect(result["index"])) as con:
+            spans=set(con.execute("SELECT name,line,end_line FROM symbols WHERE path='logic.py'"))
+        self.assertTrue({("Worker",1,4),("run",2,4),("aggregate",6,7)}<=spans,spans)
+
+    def test_frozen_old_declaration_index_is_not_rewritten(self):
+        self.store.record_index(self.sid,"logic.py",[
+            {"entry_id":"legacy","name":"aggregate","kind":"function","start_line":6,"end_line":6}])
+        parts,groups=semantic_snapshot_structure(self.store,self.sid,"logic.py",budget=self.budget)
+        self.assertEqual([n for p in parts for n in range(p.start_line,p.end_line+1)],list(range(1,8)))
+        self.assertIn(("aggregate",6,7),[(g["name"],g["start_line"],g["end_line"]) for g in groups])
+        group=next(g for g in groups if g["name"]=="aggregate")
+        self.assertEqual(group["index_entry_id"],"")
+        with closing(sqlite3.connect(self.db)) as con:
+            self.assertEqual(con.execute("SELECT start_line,end_line FROM source_index_entries WHERE entry_id='legacy'").fetchone(),(6,6))
+
+    def test_single_scope_parents_reuse_semantics_without_calls(self):
+        root=self.file.parent
+        self.file.write_text("def aggregate(values):\n    return sum(values)\n",encoding="utf-8")
+        sid=SourceVersionStore(Repo(root),self.db).capture()
+        report=build_snapshot_tree(Repo(root),sid,version_db=self.db,revision="single",
+                paths=["logic.py"],llm=self.model,context_budget=self.budget,max_llm_calls=1,
+                require_complete=True,model_identity="fake@digest")
+        self.assertTrue(report["semantic_complete"],report)
+        self.assertEqual(report["llm_calls"],1)
+        self.assertEqual(report["source_lines_semantic"],2)
+
+    def test_staged_leaf_is_available_before_whole_file_complete(self):
+        with patch("knowledge_semantics.model_identity",return_value="fake@digest"):
+            nav=knowledge_navigation(self.repo,"checkpoint recovery",snapshot_id=self.sid,
+                version_db=self.db,candidate_paths=["logic.py"],semantic_llm=self.model,
+                semantic_max_calls=1)
+        self.assertEqual(nav["semantic_construction"]["complete_files"],0)
+        self.assertGreater(len(nav["semantic_hints"]),0)
+        self.assertEqual(nav["citations"],[])
+        self.assertTrue(all(n["path"]=="logic.py" for n in nav["semantic_hints"]))
+        revision=nav["semantic_construction"]["files"]["logic.py"]["revision"]
+        self.assertTrue(staged_segments(self.db,self.sid,revision,"logic.py"))
+
+    def test_reasoning_uses_semantic_hint_but_only_raw_citations(self):
+        hints=[{"node_id":"current","path":"logic.py","start_line":1,"end_line":4,
+                "summary":"Checkpoint recovery from current snapshot."},
+               {"node_id":"unrelated","path":"elsewhere.py","start_line":1,"end_line":1,
+                "summary":"Do not use this."}]
+        result=synthesize(self.model,"Explain checkpoint recovery","Use raw evidence.",
+            [("logic.py",2,"2 |     def run(self):")],semantic_hints=hints)
+        self.assertEqual(result["semantic_hint_nodes_used"],["current"])
+        self.assertEqual(result["semantic_hint_batches"],1)
+        self.assertEqual(result["visible_refs"],["logic.py:2"])
+        self.assertEqual(result["source_citations"],["logic.py:2"])
+        self.assertNotIn("Do not use this",self.model.prompts[0])
+
+    def test_hint_overflow_retries_raw_without_dropping_source(self):
+        original=self.model.call
+        def call(messages,**kwargs):
+            if "Prior T3 knowledge" in messages[-1]["content"]:
+                raise RuntimeError("Ollama returned HTTP 400: the prompt is longer than the context length currently available to the model")
+            return original(messages,**kwargs)
+        with patch.object(self.model,"call",side_effect=call):
+            result=synthesize(self.model,"Explain","Use raw evidence.",
+               [("logic.py",2,"2 |     def run(self):")],semantic_hints=[
+                {"node_id":"current","path":"logic.py","start_line":1,"end_line":4,
+                 "summary":"Prior knowledge."}])
+        self.assertEqual(result["source_lines_analyzed"],1)
+        self.assertEqual(result["semantic_hint_batches"],0)
+        self.assertEqual(result["overflow_retries"],1)
+        self.assertFalse(result["partial"])
+
+    def test_latest_historical_t3_is_compared_without_promoting_old_evidence(self):
+        a=build_snapshot_tree(self.repo,self.sid,version_db=self.db,revision="version-A",
+                paths=["logic.py"],llm=self.model,context_budget=self.budget,max_llm_calls=20,
+                require_complete=True,model_identity="fake@digest")
+        self.assertTrue(a["semantic_complete"],a)
+        self.file.write_text(self.file.read_text().replace("sum(values)","max(values)"),encoding="utf-8")
+        current=SourceVersionStore(Repo(self.file.parent),self.db).capture()
+        h=HistoricalFeedback(Repo(self.file.parent),self.db)
+        comparison=h.compare_latest(current)
+        self.assertEqual(comparison["source_snapshot"],self.sid)
+        self.assertGreater(comparison["created"],0)
+        self.assertFalse(comparison["semantic_verification"])
+        self.assertTrue(h.feedback(current)["rebuild_queue"])
+        b=build_snapshot_tree(Repo(self.file.parent),current,version_db=self.db,revision="version-B",
+                paths=["logic.py"],llm=self.model,context_budget=self.budget,max_llm_calls=20,
+                require_complete=True,model_identity="fake@digest")
+        self.assertTrue(b["semantic_complete"],b)
+        self.assertGreater(b["semantic_cache_hits"],0)
+        self.assertIn("sum(values)",self.store.read_raw(self.sid,"logic.py").decode())
+        self.assertIn("max(values)",self.store.read_raw(current,"logic.py").decode())
+
+
+if __name__=="__main__":
+    unittest.main()
