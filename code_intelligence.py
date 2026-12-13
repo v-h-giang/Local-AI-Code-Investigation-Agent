@@ -25,7 +25,7 @@ from knowledge_base import expand_query_terms
 from knowledge_retrieval import safe_knowledge_terms, discover_concept_paths, related_source_paths
 from codebase import Repo
 
-SCHEMA_VERSION = '49.3'
+SCHEMA_VERSION = '49.4'
 TYPE_RE = re.compile(r'\b(class|interface|enum|record)\s+([A-Za-z_$][\w$]*)')
 JAVA_METHOD = re.compile(r'\b(?:public|private|protected|static|final|synchronized|abstract|native|default|override|async|\s)+\s*(?:<[^>]+>\s*)?(?:[\w.$<>\[\],?]+\s+)?([A-Za-z_$][\w$]*)\s*\(([^;{}()]*)\)\s*(?:throws\s+[\w.,\s]+)?\s*(?:\{|;)',re.M)
 AS_METHOD = re.compile(r'\bfunction\s+([\w$]+)\s*\(([^()]*)\)')
@@ -140,7 +140,7 @@ def _python_symbols(source):
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 kind = 'class' if isinstance(child, ast.ClassDef) else 'function'
-                symbols.append((kind, child.name, child.lineno, owner))
+                symbols.append((kind, child.name, child.lineno, child.end_lineno or child.lineno, owner))
                 visit(child, child.name if kind == 'class' else owner)
             else:
                 visit(child, owner)
@@ -157,10 +157,10 @@ def _index_file(conn,repo,path,source):
         conn.execute('INSERT OR IGNORE INTO symbols VALUES (?,?,?,?,?,?,?,?,?)',
             (_stable_id(kind,path,name,start),path,start,end,name,kind,'',snippet,_module(path)))
     if ext in ('.py', '.pyi'):
-        for kind, name, number, owner_name in _python_symbols(source):
+        for kind, name, number, end, owner_name in _python_symbols(source):
             snippet = lines[number-1].strip()[:240]
             conn.execute('INSERT OR REPLACE INTO symbols VALUES (?,?,?,?,?,?,?,?,?)',
-                (_stable_id(kind,path,name,number),path,number,number,name,kind,
+                (_stable_id(kind,path,name,number),path,number,end,name,kind,
                  owner_name,snippet,_module(path)))
     # Add conservative multi-language declarations that optional Tree-sitter
     # grammars may not expose with a standard 'name' field (e.g. Fortran).
