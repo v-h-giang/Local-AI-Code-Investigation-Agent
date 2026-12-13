@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from local_workflow import CallBudgetExceeded, LocalCallBudget, digest
 from context_inference import is_context_overflow, reduce_findings
 
-SCHEMA = "whole-file-t3-v1"
+SCHEMA = "whole-file-t3-v2"
 
 
 def model_identity(llm):
@@ -172,3 +172,29 @@ def summarize_unit(llm, budget, items, *, context, limit, source_lines=False):
     if not result or len(result) > limit:
         raise ValueError("Semantic summary is empty or exceeds storage limit")
     return result
+
+
+def stage_segment(db_path, snapshot_id, revision, path, start, end, summary):
+    """Persist a completed leaf, not a completed file. Same version DB."""
+    with closing(sqlite3.connect(db_path)) as con, con:
+        con.execute("""CREATE TABLE IF NOT EXISTS knowledge_semantic_segments(
+            snapshot_id INTEGER NOT NULL, revision TEXT NOT NULL, path TEXT NOT NULL,
+            start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, summary TEXT NOT NULL,
+            PRIMARY KEY(snapshot_id,revision,path,start_line,end_line),
+            FOREIGN KEY(snapshot_id,path) REFERENCES snapshot_files(snapshot_id,path))""")
+        con.execute("INSERT OR IGNORE INTO knowledge_semantic_segments VALUES (?,?,?,?,?,?)",
+                    (snapshot_id,revision,path,start,end,summary))
+
+
+def staged_segments(db_path, snapshot_id, revision, path):
+    with closing(sqlite3.connect(db_path)) as con:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_semantic_segments'").fetchone():
+            return []
+        return [{"node_id":f"staged:{revision}:{path}:{lo}-{hi}","path":path,
+                 "start_line":lo,"end_line":hi,"summary":summary,
+                 "node_kind":"segment","trust_tier":"T3","status":"source_bound",
+                 "snapshot_id":snapshot_id,"navigation_only":True,
+                 "verified_semantic_claim":False}
+                for lo,hi,summary in con.execute("""SELECT start_line,end_line,summary
+                    FROM knowledge_semantic_segments WHERE snapshot_id=? AND revision=? AND path=?
+                    ORDER BY start_line,end_line""",(snapshot_id,revision,path))]
