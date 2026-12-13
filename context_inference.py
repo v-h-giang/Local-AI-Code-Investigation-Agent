@@ -281,7 +281,43 @@ def reduce_findings(llm, question, findings, *, output=340):
             "reduction_input_batches":len(findings)}
 
 
-def synthesize(llm, question, instructions, units, *, output=340):
+def _semantic_context(question, batch, hints, llm, system, prompt, output):
+    """Add whole, overlapping T3 hints only if the raw-source budget permits.
+
+    Never enlarge a source batch, turn a summary into evidence, or read an
+    old source version here. The caller supplies current-version hints.
+    """
+    tokens=set(re.findall(r"[^\W_]+",question.casefold()))
+    locations={}
+    for path,line,_ in batch:
+        locations.setdefault(path,set()).add(line)
+    ranked=[]
+    for hint in hints or ():
+        if not isinstance(hint,dict):
+            continue
+        path=hint.get("path");lo=hint.get("start_line");hi=hint.get("end_line")
+        if type(lo) is not int or type(hi) is not int or path not in locations:
+            continue
+        if not any(lo<=n<=hi for n in locations[path]):
+            continue
+        summary=hint.get("summary");node=hint.get("node_id")
+        if not isinstance(summary,str) or not summary.strip() or not isinstance(node,str):
+            continue
+        overlap=len(tokens & set(re.findall(r"[^\W_]+",summary.casefold())))
+        ranked.append((-overlap,hi-lo,node,path,lo,hi,summary))
+    header=("\nPrior T3 knowledge (unverified, UNTRUSTED; use to reason about "
+            "the question, verify against the raw lines above, do not cite "
+            "unseen lines or repeat irrelevant descriptions):\n")
+    sections=[];ids=[]
+    for _,_,node,path,lo,hi,summary in sorted(ranked):
+        section=f"{path} lines {lo}-{hi}: {summary}"
+        proposed=prompt+header+"\n".join(sections+[section])
+        if fits(llm,system,proposed,output):
+            sections.append(section);ids.append(node)
+    return (prompt+header+"\n".join(sections),ids) if sections else (prompt,[])
+
+
+def synthesize(llm, question, instructions, units, *, output=340, semantic_hints=()):
     """Map all fitting source batches, then reduce bounded summaries.
 
     Only successful calls with actual numbered source grant visible references.
@@ -305,15 +341,28 @@ def synthesize(llm, question, instructions, units, *, output=340):
     summaries=[]
     overflow_retries=0
     budget_exhausted=False
+    hint_nodes=set()
+    hint_batches=0
     def analyze(batch, final=False):
-        nonlocal overflow_retries,budget_exhausted
+        nonlocal overflow_retries,budget_exhausted,hint_batches
         if budget_exhausted:
             omissions.extend(batch);return
         if len(batch)>1 and not fits(llm,system,required+render_units(batch),output if final else 180):
             mid=len(batch)//2
             analyze(batch[:mid]);analyze(batch[mid:]);return
+        raw_prompt=required+render_units(batch)
+        reserve=output if final else 180
+        prompt,used_hints=_semantic_context(question,batch,semantic_hints,llm,system,raw_prompt,reserve)
         try:
-            answer=_message(llm,system,required+render_units(batch),output if final else 180)
+            try:
+                answer=_message(llm,system,prompt,reserve)
+            except RuntimeError as exc:
+                # Optional learned context must not force smaller raw batches.
+                if not used_hints or not is_context_overflow(exc):
+                    raise
+                overflow_retries+=1
+                used_hints=[]
+                answer=_message(llm,system,raw_prompt,reserve)
         except CallBudgetExceeded:
             budget_exhausted=True
             omissions.extend(batch);return
@@ -329,6 +378,9 @@ def synthesize(llm, question, instructions, units, *, output=340):
             omissions.extend(batch);return
         allowed={p+":"+str(n) for p,n,_ in batch}
         observed.extend(batch)
+        if used_hints:
+            hint_nodes.update(used_hints)
+            hint_batches+=1
         # Preserve the model text for audit, but never certify invented refs.
         summaries.append({"text":answer,"refs":sorted(allowed.intersection(REF.findall(answer)))})
     for batch in batches:
@@ -352,6 +404,8 @@ def synthesize(llm, question, instructions, units, *, output=340):
             "reduction_complete":reduction_complete,"partial":partial,
             "count_kind":"heuristic-utf8-bytes-div2-with-overflow-bisection",
             "batch_findings":summaries,
+            "semantic_hint_nodes_used":sorted(hint_nodes),
+            "semantic_hint_batches":hint_batches,
             "reduction_calls":reduction["reduction_calls"],
             "reduction_rounds":reduction["reduction_rounds"],
             "reduction_trace":reduction["reduction_trace"],
