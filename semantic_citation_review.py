@@ -37,7 +37,7 @@ def extract_claims(answer: str, *, limit: int = 8) -> list[dict]:
                 refs.append({"path":match.group(1),"start_line":lo,
                              "end_line":hi,"ref":match.group(0)})
             chunks.append({"statement":statement,"refs":refs})
-            if len(chunks)>=limit:
+            if limit is not None and len(chunks)>=limit:
                 return chunks
     return chunks
 
@@ -100,14 +100,15 @@ def review_claims(repo: Repo, snapshot_id: int, *,
                   version_db: str | Path | None = None,
                   num_ctx: int = 2048,
                   max_claims: int = 8,
-                  max_refs_per_claim: int = 3) -> dict:
+                  max_refs_per_claim: int = 3,
+                  allowed_refs: list[str] | None = None) -> dict:
     """Fail closed: a literal citation alone never becomes semantic proof."""
     if not 1 <= max_claims <= 50 or not 1 <= max_refs_per_claim <= 10:
         raise ValueError("Invalid review limits")
     if (claims is None)==(answer is None):
         raise ValueError("Provide either explicit claims or a generated answer")
     if claims is None:
-        claims=extract_claims(answer,limit=max_claims)
+        claims=extract_claims(answer,limit=None)
     if not isinstance(claims,list):
         raise ValueError("Claims must be a list")
     if llm is not None and num_ctx<512:
@@ -117,6 +118,7 @@ def review_claims(repo: Repo, snapshot_id: int, *,
     if snapshot_id not in {s["id"] for s in store.snapshots()}:
         raise ValueError("Unknown source snapshot")
     output=[]
+    allowed=set(allowed_refs) if allowed_refs is not None else None
     for item in claims[:max_claims]:
         if not isinstance(item,dict):
             raise ValueError("Claim must be a mapping")
@@ -149,6 +151,13 @@ def review_claims(repo: Repo, snapshot_id: int, *,
             if not isinstance(ref,dict) or not all(
                     key in ref for key in ("path","start_line","end_line")):
                 record["status"]="invalid_citation"
+                break
+            lo,hi=ref["start_line"],ref["end_line"]
+            if allowed is not None and (not isinstance(ref["path"],str) or type(lo) is not int
+                    or type(hi) is not int or not 1<=lo<=hi or hi-lo+1>20
+                    or any(ref["path"]+":"+str(n) not in allowed for n in range(lo,hi+1))):
+                record["status"]="invalid_citation"
+                record["citation_error"]="citation_not_model_visible"
                 break
             line,issue=_source_for_claim(repo,store,snapshot_id,ref)
             if issue is not None:
@@ -201,6 +210,8 @@ def review_claims(repo: Repo, snapshot_id: int, *,
     return {"snapshot_id":snapshot_id,
             "claims_reviewed":len(output),
             "claims_total_supplied":len(claims),
+            "claims_not_reviewed":max(0,len(claims)-len(output)),
+            "model_visible_refs_required":allowed is not None,
             "results":output,
             "source_bound_count":sum(bool(row["refs"]) and row["status"] not in
                                      ("invalid_citation","too_many_citations")
