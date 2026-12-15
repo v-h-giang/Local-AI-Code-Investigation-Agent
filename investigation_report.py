@@ -518,6 +518,7 @@ def _save_markdown(dest, investigation_id, question, result, evidence, rejected,
                   'Đánh giá model chỉ là nhận định tạm thời; không tự xác minh ngữ nghĩa.', '',
                   '- Snapshot kiểm tra: ' + str(citation_review.get('snapshot_id','unknown')),
                   '- Số nhận định đã kiểm tra: ' + str(citation_review.get('claims_reviewed',0)),
+                  '- Số nhận định chưa được kiểm tra: ' + str(citation_review.get('claims_not_reviewed','unknown')), 
                   '- Số nhận định model đánh giá được hỗ trợ: ' +
                   str(citation_review.get('model_supported_count',0)), '']
         for item in (citation_review.get('results') or [])[:12]:
@@ -547,6 +548,15 @@ def _save_markdown(dest, investigation_id, question, result, evidence, rejected,
                      (feedback.get('unresolved_questions') or [])[:40])
         if not feedback.get('unresolved_questions'):
             lines.append('Không có câu hỏi chưa giải quyết được đăng ký.')
+        paired=feedback.get('paired_model_review') or {}
+        if paired:
+            lines += ['', '### Đối chiếu ngữ nghĩa A/B (chưa xác minh)', '',
+                      '- LLM calls: '+str(paired.get('llm_calls',0))]
+            for item in paired.get('reviews') or []:
+                lines.append('- '+str(item.get('conflict_id',''))+' — '+str(item.get('verdict',item.get('status','unreviewed'))))
+        for choice in feedback.get('approved_references') or []:
+            lines.append('- Tri thức tham chiếu đã chọn: '+str(choice.get('subject_key',''))+
+                         ' / snapshot '+str(choice.get('snapshot_id',''))+' (không phải chứng cứ B).')
         lines += ['', '### Cập nhật tri thức cần thực hiện', '',
                   '- Nút đang chờ tái kiểm chứng: ' +
                   str(len(feedback.get('rebuild_queue') or [])), '']
