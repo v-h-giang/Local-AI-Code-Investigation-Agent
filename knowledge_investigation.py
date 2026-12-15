@@ -306,6 +306,7 @@ def knowledge_navigation(repo: Repo, question: str, *,
     historical=[]
     previous=None
     history_origins={}
+    history_nodes={}
     if semantic_llm is not None:
         with closing(sqlite3.connect(tree.path)) as con:
             previous=con.execute("""SELECT MAX(snapshot_id) FROM knowledge_tree_nodes
@@ -331,15 +332,18 @@ def knowledge_navigation(repo: Repo, question: str, *,
                 if old.get("trust_tier")!="T3" or old.get("status")!="source_bound":
                     continue
                 if old.get("path"):
-                    leads=[old["path"]]
+                    leads=[old]
                 else:
-                    leads=[child["path"] for child in _descendants(tree,old)
+                    leads=[child for child in _descendants(tree,old)
                            if child["node_kind"]=="file" and child.get("path")
                            and terms & _words(child.get("summary",""))]
-                for path in leads:
-                    if path in inventory and path not in paths and path not in historical:
-                        historical.append(path)
-                        history_origins[path]=old["snapshot_id"]
+                for lead in leads:
+                    path=lead["path"]
+                    if path in inventory:
+                        history_nodes.setdefault(path,[]).append(lead)
+                        if path not in paths and path not in historical:
+                            historical.append(path)
+                            history_origins[path]=lead["snapshot_id"]
     interleaved=[]
     for i in range(max(len(combined),len(historical))):
         if i<len(combined):
@@ -429,13 +433,43 @@ def knowledge_navigation(repo: Repo, question: str, *,
                 construction["staged_segments"]=len(staged)
                 construction["source_lines_semantic"]=sum(n["end_line"]-n["start_line"]+1 for n in staged)
             anchors=semantic_anchor_windows(path,lines,learned,scoped_terms)
-            scoped=distinct_windows(anchors,ranked,per_file=per_file,max_windows=per_file)
+            # Historical summary matches may have no literal term in B.
+            # Map only their actual old source ranges to new candidate ranges;
+            # never pass A source or A citations to current inference.
+            history_windows=[]
+            from historical_feedback import map_source_range
+            for old in history_nodes.get(path,[]):
+                if len(history_windows)>=per_file:
+                    break
+                a_lines=_decode(tree.store.read_raw(old["snapshot_id"],path)).splitlines()
+                lo,hi=old.get("start_line"),old.get("end_line")
+                if type(lo) is not int or type(hi) is not int:
+                    continue
+                if hi-lo+1<=48:
+                    old_windows=[{"start_line":lo,"end_line":hi}]
+                else:
+                    old_windows=semantic_anchor_windows(path,a_lines,[old],scoped_terms)
+                    if not old_windows:
+                        old_windows,_=_rank_file(tree,old,a_lines,scoped_terms)
+                for w in old_windows[:per_file]:
+                    mapped=map_source_range(a_lines,lines,w["start_line"],w["end_line"])
+                    if mapped:
+                        start,end=mapped
+                        for n in range(start,end+1,48):
+                            history_windows.append({"path":path,"start_line":n,"end_line":min(end,n+47),
+                                                    "origin":"historical-range-mapped-to-current"})
+                            if len(history_windows)>=per_file:
+                                break
+                    if len(history_windows)>=per_file:
+                        break
+            scoped=distinct_windows(anchors,history_windows+ranked,per_file=per_file,max_windows=per_file)
             scored.extend(scoped)
             scanned[path]={"lines":len(lines),"segments_scanned":count,
                            "root_tier":root["trust_tier"],"windows_selected":len(scoped),
                            "planner_query_used":bool(isinstance(hint,str) and hint.strip()),
                            "semantic_hint_nodes":len(learned),
-                           "semantic_anchor_windows":sum(w.get("origin")=="hierarchical-semantic-anchor" for w in scoped)}
+                           "semantic_anchor_windows":sum(w.get("origin")=="hierarchical-semantic-anchor" for w in scoped),
+                           "historical_mapped_windows":sum(w.get("origin")=="historical-range-mapped-to-current" for w in scoped)}
             safe.append({k:root[k] for k in ("node_id","parent_id","node_kind","trust_tier",
                         "status","summary","path","start_line","end_line")})
         except (OSError,ValueError,KeyError,sqlite3.Error) as exc:
