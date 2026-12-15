@@ -394,6 +394,24 @@ def knowledge_navigation(repo: Repo, question: str, *,
                         "status","summary","path","start_line","end_line")})
         except (OSError,ValueError,KeyError,sqlite3.Error) as exc:
             diagnostics.append({"path":path,"error":str(exc)[:160]})
+    # The integrated hierarchy provides cross-file hypotheses, not citations.
+    # Carry only current, published aggregate nodes. Actual source visibility
+    # is checked again by the map/reduce inference stage before using a hint.
+    aggregation=semantic_construction.get("aggregation") or {}
+    aggregate_hints=[]
+    for node in [*(aggregation.get("modules") or {}).values(),aggregation.get("project")]:
+        if not isinstance(node,dict) or node.get("snapshot_id")!=sid:
+            continue
+        if node.get("trust_tier")!="T3" or node.get("status")!="source_bound":
+            continue
+        linked_paths=sorted({ev["path"] for ev in tree.source_refs(node["node_id"])})
+        if len(linked_paths)<2:
+            continue
+        if set(linked_paths)!=set((node.get("scope") or {}).get("paths") or []):
+            continue
+        aggregate_hints.append({"node_id":node["node_id"],"node_kind":node["node_kind"],
+            "summary":node["summary"],"paths":linked_paths,"snapshot_id":sid,
+            "scope":node["scope"],"navigation_only":True})
     windows=distinct_windows([],scored,per_file=per_file,max_windows=48)
     actions=[{"tool":"read_source","path":w["path"],
               "start_line":w["start_line"],"end_line":w["end_line"]} for w in windows]
@@ -403,6 +421,7 @@ def knowledge_navigation(repo: Repo, question: str, *,
             "windows":windows,"files_scanned":scanned,"diagnostics":diagnostics,
             "semantic_construction":semantic_construction,
             "semantic_hints":semantic_hints,
+            "aggregate_hints":aggregate_hints,
             "staged_knowledge_leads":[p for p in global_leads if p in staged_leads],
             "citations":[],"fallback_required":not bool(actions),
             "note":"Descendant summaries and raw lexical matches guide source selection; "
