@@ -167,7 +167,7 @@ class SemanticReasoningTests(unittest.TestCase):
             self.assertEqual(first["semantic_construction"]["complete_files"],0)
             self.assertTrue(first["semantic_hints"])
             before=len(self.model.prompts)
-            second=knowledge_navigation(self.repo,"checkpoint recovery",snapshot_id=sid,
+            second=knowledge_navigation(self.repo,"How is the checkpoint handled?",snapshot_id=sid,
                 version_db=self.db,candidate_paths=["unrelated.py"],semantic_llm=self.model,
                 semantic_max_calls=0)
             self.assertIn("logic.py",second["staged_knowledge_leads"])
@@ -177,7 +177,7 @@ class SemanticReasoningTests(unittest.TestCase):
             self.assertEqual(len(self.model.prompts),before)
             self.file.write_text(self.file.read_text()+"\n# changed\n",encoding="utf-8")
             new_sid=self.store.capture()
-            third=knowledge_navigation(self.repo,"checkpoint recovery",snapshot_id=new_sid,
+            third=knowledge_navigation(self.repo,"How is the checkpoint handled?",snapshot_id=new_sid,
                 version_db=self.db,candidate_paths=["unrelated.py"],semantic_llm=self.model,
                 semantic_max_calls=0)
             self.assertNotIn("logic.py",third["staged_knowledge_leads"])
