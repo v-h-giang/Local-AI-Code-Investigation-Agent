@@ -204,5 +204,73 @@ class SemanticReasoningTests(unittest.TestCase):
         self.assertEqual(self.model.prompts[0].count("Checkpoint recovery from current snapshot."),1)
 
 
+    def test_integrated_module_project_reuses_files_learned_in_distinct_questions(self):
+        from knowledge_investigation import enrich_candidate_knowledge
+        root=self.file.parent
+        (root/"a.py").write_text("def dispatch():\n    return 1\n",encoding="utf-8")
+        (root/"b.py").write_text("def aggregate():\n    return 2\n",encoding="utf-8")
+        repo=Repo(root)
+        sid=SourceVersionStore(repo,self.db).capture()
+        tree=RepositoryKnowledgeTree(repo,self.db)
+        with patch("knowledge_semantics.model_identity",return_value="fake@digest"):
+            first,one=enrich_candidate_knowledge(tree,sid,["a.py"],self.model,16)
+            self.assertEqual(one["complete_files"],1,one)
+            self.assertIsNone(one["aggregation"]["project"])
+            second,two=enrich_candidate_knowledge(tree,sid,["b.py"],self.model,16)
+            self.assertEqual(set(second),{"b.py"})
+            self.assertEqual(two["complete_files"],1,two)
+            combined=two["aggregation"]
+            self.assertTrue(combined["project_completed"],combined)
+            self.assertEqual(combined["files_learned"],2)
+            self.assertEqual(combined["llm_calls"],1)
+            module=combined["modules"]["."]
+            project=combined["project"]
+            self.assertEqual(module["scope"]["paths"],["a.py","b.py"])
+            self.assertEqual(module["scope"]["snapshot_files"],3)
+            self.assertIn("2/3",project["summary"])
+            self.assertEqual({n["node_id"] for n in tree.children(module["node_id"])},
+                             {first["a.py"]["node_id"],second["b.py"]["node_id"]})
+            self.assertEqual([n["node_id"] for n in tree.children(project["node_id"])],
+                             [module["node_id"]])
+            self.assertEqual({ev["path"] for ev in tree.source_refs(project["node_id"])},
+                             {"a.py","b.py"})
+            before=len(self.model.prompts)
+            _,warm=enrich_candidate_knowledge(tree,sid,["b.py"],self.model,0)
+            self.assertEqual(warm["llm_calls"],0)
+            self.assertEqual(len(self.model.prompts),before)
+            self.assertEqual(warm["aggregation"]["project"]["node_id"],project["node_id"])
+            self.assertTrue(warm["aggregation"]["project"]["reused"])
+            # A change creates a new snapshot; no old aggregate can be reused
+            # as a node in B, although unchanged semantic input can be reused.
+            (root/"b.py").write_text("def aggregate():\n    return 3\n",encoding="utf-8")
+            new_repo=Repo(root)
+            new_sid=SourceVersionStore(new_repo,self.db).capture()
+            new_tree=RepositoryKnowledgeTree(new_repo,self.db)
+            _,fresh=enrich_candidate_knowledge(new_tree,new_sid,["a.py","b.py"],self.model,16)
+            self.assertTrue(fresh["aggregation"]["project_completed"],fresh)
+            self.assertNotEqual(fresh["aggregation"]["project"]["node_id"],project["node_id"])
+            self.assertTrue(all(n["snapshot_id"]==new_sid for n in
+                new_tree.children(fresh["aggregation"]["project"]["node_id"])))
+            self.assertGreater(fresh["cache_hits"],0)
+
+    def test_integrated_knowledge_does_not_publish_project_on_budget_exhaustion(self):
+        from knowledge_investigation import enrich_candidate_knowledge
+        root=self.file.parent
+        (root/"a.py").write_text("def dispatch():\n    return 1\n",encoding="utf-8")
+        (root/"b.py").write_text("def aggregate():\n    return 2\n",encoding="utf-8")
+        repo=Repo(root)
+        sid=SourceVersionStore(repo,self.db).capture()
+        tree=RepositoryKnowledgeTree(repo,self.db)
+        with patch("knowledge_semantics.model_identity",return_value="fake@digest"):
+            _,report=enrich_candidate_knowledge(tree,sid,["a.py","b.py"],self.model,2)
+            self.assertEqual(report["complete_files"],2,report)
+            self.assertEqual(report["llm_calls"],2)
+            self.assertFalse(report["aggregation"]["project_completed"])
+            self.assertIn("reason",report["aggregation"]["modules"]["."])
+            _,retry=enrich_candidate_knowledge(tree,sid,["b.py"],self.model,1)
+            self.assertTrue(retry["aggregation"]["project_completed"],retry)
+            self.assertEqual(retry["llm_calls"],1)
+
+
 if __name__=="__main__":
     unittest.main()
