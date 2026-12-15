@@ -272,5 +272,31 @@ class SemanticReasoningTests(unittest.TestCase):
             self.assertEqual(retry["llm_calls"],1)
 
 
+    def test_project_composes_distinct_directory_modules(self):
+        from knowledge_investigation import enrich_candidate_knowledge
+        root=self.file.parent
+        for folder,name in (("dispatch","send"),("aggregate","collect")):
+            (root/folder).mkdir()
+            (root/folder/"logic.py").write_text(
+                f"def {name}():\n    return 1\n",encoding="utf-8")
+        repo=Repo(root)
+        sid=SourceVersionStore(repo,self.db).capture()
+        tree=RepositoryKnowledgeTree(repo,self.db)
+        paths=["dispatch/logic.py","aggregate/logic.py"]
+        with patch("knowledge_semantics.model_identity",return_value="fake@digest"):
+            _,report=enrich_candidate_knowledge(tree,sid,paths,self.model,16)
+            result=report["aggregation"]
+            self.assertTrue(result["project_completed"],result)
+            self.assertEqual(result["modules_completed"],2)
+            self.assertEqual(result["llm_calls"],1)
+            project=result["project"]
+            self.assertEqual(project["scope"]["paths"],sorted(paths))
+            children=tree.children(project["node_id"])
+            self.assertEqual(len(children),2)
+            self.assertEqual({n["node_kind"] for n in children},{"module"})
+            self.assertEqual({f["path"] for n in children for f in tree.children(n["node_id"])},set(paths))
+            self.assertEqual({r["path"] for r in tree.source_refs(project["node_id"])},set(paths))
+
+
 if __name__=="__main__":
     unittest.main()
