@@ -171,12 +171,21 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
     # Learn implementation before supporting examples at equal scope. This
     # is only construction order, not a change to the P1.5 source ranking.
     paths=sorted(paths,key=lambda p:source_file_role(p)!="implementation")
+    requested=set(paths)
+    aggregate_roots={}
     with closing(sqlite3.connect(tree.path)) as conn:
-        for path in paths:
+        # Previously learned files are eligible for aggregation even if a
+        # different question no longer retrieves them. Never learn additional
+        # files here: only resolve their exact active published revision.
+        known=[p for (p,) in conn.execute("""SELECT DISTINCT path FROM knowledge_tree_nodes
+            WHERE snapshot_id=? AND node_kind='file' AND trust_tier='T3'
+            ORDER BY path""",(sid,)) if p and p not in requested]
+        for path in paths+known:
             raw_row=conn.execute("SELECT sha256 FROM snapshot_files WHERE snapshot_id=? AND path=?",
                                  (sid,path)).fetchone()
             if raw_row is None:
-                result["files"][path]={"semantic_complete":False,"reason":"outside-snapshot"}
+                if path in requested:
+                    result["files"][path]={"semantic_complete":False,"reason":"outside-snapshot"}
                 continue
             entries=conn.execute("""SELECT entry_id,kind,name,start_line,end_line FROM source_index_entries
                                   WHERE snapshot_id=? AND path=? ORDER BY entry_id""",(sid,path)).fetchall()
@@ -195,12 +204,17 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
                 row=conn.execute("SELECT * FROM knowledge_tree_nodes WHERE node_id=? AND trust_tier='T3'",(node_id,)).fetchone()
                 conn.row_factory=None
                 if row:
+                    aggregate_roots[path]=dict(row)
+                    if path not in requested:
+                        continue
                     preferred[path]=dict(row)
                     result["files"][path]={"semantic_complete":True,"revision":revision,
                         "source_lines_total":row["end_line"],"source_lines_semantic":row["end_line"],
                         "llm_calls":0,"semantic_cache_hits":0,"reused_tree":True}
                     result["complete_files"]+=1
                     continue
+            if path not in requested:
+                continue
             remaining=max_calls-result["llm_calls"]
             if remaining<=0:
                 result["files"][path]={"semantic_complete":False,"revision":revision,"reason":"semantic-sub-budget"}
@@ -228,6 +242,7 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
                     conn.row_factory=None
                     if row:
                         preferred[path]=dict(row)
+                        aggregate_roots[path]=dict(row)
                         result["complete_files"]+=1
             except (ValueError,TypeError,RuntimeError,OSError,sqlite3.Error) as exc:
                 # This is knowledge enrichment, not the source-evidence
@@ -235,6 +250,18 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
                 actual=max(0,getattr(llm,"calls_used",before)-before)
                 result["llm_calls"]+=actual
                 result["files"][path]={"semantic_complete":False,"revision":revision,"reason":str(exc)[:240]}
+    from knowledge_aggregation import compose_knowledge
+    before=getattr(llm,"calls_used",0)
+    result["file_llm_calls"]=result["llm_calls"]
+    try:
+        aggregate=compose_knowledge(tree,sid,aggregate_roots,llm,budget,identity,
+                                    max(0,max_calls-result["llm_calls"]))
+        result["aggregation"]=aggregate
+        result["llm_calls"]+=aggregate["llm_calls"]
+        result["cache_hits"]+=aggregate["cache_hits"]
+    except (ValueError,TypeError,RuntimeError,OSError,sqlite3.Error) as exc:
+        result["llm_calls"]+=max(0,getattr(llm,"calls_used",before)-before)
+        result["aggregation"]={"error":str(exc)[:200],"project_completed":False}
     return preferred,result
 
 
