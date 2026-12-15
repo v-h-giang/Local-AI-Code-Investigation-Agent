@@ -391,6 +391,10 @@ def machine_metrics(case, project, folder, stdout=''):
         metrics['semantic_knowledge_complete_files']=knowledge.get('complete_files',0)
         metrics['semantic_knowledge_llm_calls']=knowledge.get('llm_calls',0)
         metrics['semantic_knowledge_cache_hits']=knowledge.get('cache_hits',0)
+        aggregate=knowledge.get('aggregation') or {}
+        metrics['integrated_project_complete']=bool(aggregate.get('project_completed'))
+        metrics['integrated_module_count']=aggregate.get('modules_completed',0)
+        metrics['integrated_learned_files']=aggregate.get('files_learned',0)
         metrics['semantic_knowledge_source_lines']=sum(
             row.get('source_lines_semantic') or 0 for row in (knowledge.get('files') or {}).values())
     ctx=investigation.get('context_inference') or {}
@@ -403,7 +407,16 @@ def machine_metrics(case, project, folder, stdout=''):
                        reduction_complete=ctx.get('reduction_complete'),
                        reduction_calls=ctx.get('reduction_calls'),
                        semantic_hint_batches=ctx.get('semantic_hint_batches',0),
-                       semantic_hint_nodes_used=len(ctx.get('semantic_hint_nodes_used') or []))
+                       semantic_hint_nodes_used=len(ctx.get('semantic_hint_nodes_used') or []),
+                       aggregate_hint_nodes_used=len(ctx.get('aggregate_hint_nodes_used') or []))
+    review=investigation.get('semantic_citation_review') or {}
+    feedback=investigation.get('investigation_feedback') or {}
+    metrics['semantic_claims_reviewed']=review.get('claims_reviewed',0)
+    metrics['semantic_claims_not_reviewed']=review.get('claims_not_reviewed',0)
+    metrics['semantic_claims_model_supported']=review.get('model_supported_count',0)
+    metrics['historical_model_reviews']=len((feedback.get('paired_model_review') or {}).get('reviews') or [])
+    metrics['llm_calls']=(investigation.get('workflow_usage') or {}).get('llm_calls')
+    metrics['answer_correctness']=None
     return str(machine.get('status', 'unknown')), metrics
 
 
@@ -543,6 +556,15 @@ def save_report(run_dir, records, args, selected_count, cases=None):
                'semantic_knowledge_source_lines':sum(x.get('semantic_knowledge_source_lines') or 0 for x in records),
                'semantic_hint_batches':sum(x.get('semantic_hint_batches') or 0 for x in records),
                'semantic_hint_nodes_used':sum(x.get('semantic_hint_nodes_used') or 0 for x in records),
+               'aggregate_hint_nodes_used':sum(x.get('aggregate_hint_nodes_used') or 0 for x in records),
+               'integrated_project_completed_cases':sum(bool(x.get('integrated_project_complete')) for x in records),
+               'integrated_module_count':sum(x.get('integrated_module_count') or 0 for x in records),
+               'semantic_claims_reviewed':sum(x.get('semantic_claims_reviewed') or 0 for x in records),
+               'semantic_claims_not_reviewed':sum(x.get('semantic_claims_not_reviewed') or 0 for x in records),
+               'historical_model_reviews':sum(x.get('historical_model_reviews') or 0 for x in records),
+               'llm_calls_reported_cases':sum(x.get('llm_calls') is not None for x in records),
+               'llm_calls_total_reported':sum(x.get('llm_calls') or 0 for x in records),
+               'answer_correctness':None,
                'cases_with_valid_evidence': with_evidence,
                'failed_or_timed_out': failed + missing,
                'elapsed_seconds_total': round(sum(times), 3),
@@ -707,6 +729,8 @@ def main(argv=None):
             'semantic_knowledge':os.environ.get('LOCAL_CODE_AGENT_SEMANTIC_KNOWLEDGE','1'),
             'semantic_knowledge_max_calls':os.environ.get('LOCAL_CODE_AGENT_T3_MAX_CALLS','16'),
             'knowledge_feedback':os.environ.get('LOCAL_CODE_AGENT_KNOWLEDGE_FEEDBACK','1'),
+            'semantic_citation_review':os.environ.get('LOCAL_CODE_AGENT_SEMANTIC_CITATION_REVIEW','1'),
+            'versioned_intelligence':os.environ.get('LOCAL_CODE_AGENT_VERSIONED_INTELLIGENCE','1'),
             'version_guard':os.environ.get('LOCAL_CODE_AGENT_VERSION_GUARD','0')}
     cfgfile = run_dir / 'run_config.json'
     if cfgfile.is_file():
