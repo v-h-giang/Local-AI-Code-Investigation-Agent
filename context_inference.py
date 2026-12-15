@@ -309,11 +309,19 @@ def _semantic_context(question, batch, hints, llm, system, prompt, output):
             "the question, verify against the raw lines above, do not cite "
             "unseen lines or repeat irrelevant descriptions):\n")
     sections=[];ids=[]
+    accepted={}
     for _,_,node,path,lo,hi,summary in sorted(ranked):
+        # A same-scope parent may reuse the exact child summary. Sending
+        # both copies wastes context, but distinct/ nonoverlapping knowledge
+        # is still eligible. Prefer the more specific node (ranked above).
+        key=(path," ".join(summary.split()))
+        if any(a<=hi and lo<=b for a,b in accepted.get(key,())):
+            continue
         section=f"{path} lines {lo}-{hi}: {summary}"
         proposed=prompt+header+"\n".join(sections+[section])
         if fits(llm,system,proposed,output):
             sections.append(section);ids.append(node)
+            accepted.setdefault(key,[]).append((lo,hi))
     return (prompt+header+"\n".join(sections),ids) if sections else (prompt,[])
 
 
