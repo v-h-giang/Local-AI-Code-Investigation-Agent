@@ -88,7 +88,8 @@ class LocalCallBudget:
         if self.resume and target.exists():
             try:
                 obj = json.loads(target.read_text(encoding='utf-8'))
-                if isinstance(obj, dict) and isinstance(obj.get('message'), dict):
+                if (isinstance(obj, dict) and isinstance(obj.get('message'), dict)
+                        and obj['message'].get('_done_reason')!='length'):
                     self.cache_hits += 1
                     return obj['message']
             except (OSError, ValueError):
@@ -103,7 +104,8 @@ class LocalCallBudget:
             response = self.llm.call(messages, **args)
             if not isinstance(response, dict):
                 raise ValueError('Expected dict from Ollama')
-            atomic_json(target, {'message':response, 'model':self.model})
+            if response.get('_done_reason')!='length':
+                atomic_json(target, {'message':response, 'model':self.model})
         except Exception as exc:
             with self.audit_path.open('a', encoding='utf-8') as fp:
                 fp.write(json.dumps({'key':key,'model':self.model,'status':'failed',
