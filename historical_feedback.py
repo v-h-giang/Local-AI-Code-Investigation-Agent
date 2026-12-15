@@ -49,6 +49,11 @@ class HistoricalFeedback:
                     new_status TEXT NOT NULL,
                     rationale TEXT NOT NULL,
                     at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS knowledge_reference_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    subject_key TEXT NOT NULL,
+                    node_id TEXT NOT NULL REFERENCES knowledge_tree_nodes(node_id),
+                    rationale TEXT NOT NULL, approved_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS knowledge_rebuild_queue (
                     target_snapshot INTEGER NOT NULL REFERENCES source_snapshots(id),
                     old_node_id TEXT NOT NULL REFERENCES knowledge_tree_nodes(node_id),
@@ -102,7 +107,7 @@ class HistoricalFeedback:
                 json.dumps(original,ensure_ascii=False),
                 json.dumps(current,ensure_ascii=False))
 
-    def compare(self, source_snapshot: int, target_snapshot: int) -> dict:
+    def compare(self, source_snapshot: int, target_snapshot: int, *, node_ids=None) -> dict:
         if (type(source_snapshot) is not int or type(target_snapshot) is not int
                 or source_snapshot==target_snapshot):
             raise ValueError("Distinct source versions required")
@@ -118,6 +123,9 @@ class HistoricalFeedback:
             subjects += [("node",a,a) for (a,) in con.execute("""
                 SELECT node_id FROM knowledge_tree_nodes
                 WHERE snapshot_id=? AND trust_tier='T3'""",(source_snapshot,))]
+            if node_ids is not None:
+                selected=set(node_ids)
+                subjects=[row for row in subjects if row[2] in selected]
             for kind,subject,node_id in subjects:
                 analysis=self._classify(source_snapshot,target_snapshot,
                                         self._refs(con,kind,subject))
@@ -155,15 +163,60 @@ class HistoricalFeedback:
                 "unchanged":unchanged,"unresolved":pending,
                 "semantic_verification":False}
 
+    def approve_reference(self, subject_key, node_id, rationale):
+        """Explicit reviewer choice; never auto-promote a snapshot or claim."""
+        if not isinstance(subject_key,str) or not subject_key.strip() or len(subject_key)>240:
+            raise ValueError("Reference subject key must be nonempty and bounded")
+        if not isinstance(rationale,str) or not rationale.strip() or len(rationale)>2000:
+            raise ValueError("Reference approval requires a bounded reviewer rationale")
+        with closing(sqlite3.connect(self.db)) as con, con:
+            con.execute("PRAGMA foreign_keys=ON")
+            node=con.execute("SELECT trust_tier,status FROM knowledge_tree_nodes WHERE node_id=?",
+                             (node_id,)).fetchone()
+            if node!=("T3","source_bound") or not self._refs(con,"node",node_id):
+                raise ValueError("Reference must be source-bound T3 with recorded evidence")
+            con.execute("""INSERT INTO knowledge_reference_events
+                (subject_key,node_id,rationale,approved_at) VALUES (?,?,?,?)""",
+                (subject_key.strip(),node_id,rationale,_now()))
+        return {"subject_key":subject_key.strip(),"node_id":node_id,
+                "semantic_verification":False,"approved_reference_only":True}
+
+    def references(self):
+        with closing(sqlite3.connect(self.db)) as con:
+            con.row_factory=sqlite3.Row
+            return [dict(row) for row in con.execute("""SELECT e.subject_key,e.node_id,e.rationale,
+                e.approved_at,n.snapshot_id,n.path,n.summary
+                FROM knowledge_reference_events e JOIN knowledge_tree_nodes n ON n.node_id=e.node_id
+                WHERE e.id=(SELECT MAX(p.id) FROM knowledge_reference_events p
+                            WHERE p.subject_key=e.subject_key)
+                ORDER BY e.subject_key""")]
+
     def compare_latest(self, target_snapshot: int) -> dict:
-        """Compare the latest earlier snapshot with published semantic knowledge."""
+        """Latest earlier T3 is triage, not the authoritative knowledge version.
+
+        Explicitly approved reference nodes are also compared irrespective of
+        date; their judgments are not silently applied to the target snapshot.
+        """
         with closing(sqlite3.connect(self.db)) as con:
             previous=con.execute("""SELECT MAX(snapshot_id) FROM knowledge_tree_nodes
                 WHERE snapshot_id<? AND trust_tier='T3'""",(target_snapshot,)).fetchone()[0]
         if previous is None:
-            return {"target_snapshot":target_snapshot,"source_snapshot":None,
+            result={"target_snapshot":target_snapshot,"source_snapshot":None,
                     "semantic_verification":False,"created":0,"reason":"no-earlier-published-T3"}
-        return self.compare(previous,target_snapshot)
+        else:
+            result=self.compare(previous,target_snapshot)
+        choices=self.references()
+        grouped={}
+        for choice in choices:
+            sid=choice["snapshot_id"]
+            if sid not in (previous,target_snapshot):
+                grouped.setdefault(sid,set()).add(choice["node_id"])
+        explicit=[self.compare(sid,target_snapshot,node_ids=ids)
+                  for sid,ids in sorted(grouped.items())]
+        result["approved_references"]=choices
+        result["reference_comparisons"]=explicit
+        result["created"]+=sum(row["created"] for row in explicit)
+        return result
 
     def reconcile_current(self, target_snapshot, construction):
         """Advance only queue entries actually covered by published B knowledge.
@@ -441,6 +494,7 @@ class HistoricalFeedback:
                 SELECT old_node_id,reason,status FROM knowledge_rebuild_queue
                 WHERE target_snapshot=? ORDER BY old_node_id""",(target_snapshot,))]
         return {"target_snapshot":target_snapshot,"conflicts":records,
+                "approved_references":self.references(),
                 "unresolved_questions":[x["question"] for x in records
                                         if x["status"] in ("open","acknowledged")],
                 "rebuild_queue":queued,
