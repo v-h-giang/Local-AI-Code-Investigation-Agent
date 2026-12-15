@@ -300,7 +300,36 @@ def knowledge_navigation(repo: Repo, question: str, *,
             combined.append(staged_leads[i])
         if i<len(ordinary):
             combined.append(ordinary[i])
-    global_leads=list(dict.fromkeys(combined))[:4]
+    # Historical A knowledge is a discovery hint for B, never B evidence.
+    # Reserve no additional source windows. Interleave with current-tree
+    # global leads only; the 12 source/planner candidates remain unchanged.
+    historical=[]
+    previous=None
+    if semantic_llm is not None:
+        with closing(sqlite3.connect(tree.path)) as con:
+            previous=con.execute("""SELECT MAX(snapshot_id) FROM knowledge_tree_nodes
+                WHERE snapshot_id<? AND trust_tier='T3' AND status='source_bound'""",(sid,)).fetchone()[0]
+            inventory={p for (p,) in con.execute("SELECT path FROM snapshot_files WHERE snapshot_id=?",(sid,))}
+        if previous is not None:
+            for old in tree.search_nodes(previous," ".join(sorted(terms)),limit=max_hits):
+                if old.get("trust_tier")!="T3" or old.get("status")!="source_bound":
+                    continue
+                if old.get("path"):
+                    leads=[old["path"]]
+                else:
+                    leads=[child["path"] for child in _descendants(tree,old)
+                           if child["node_kind"]=="file" and child.get("path")
+                           and terms & _words(child.get("summary",""))]
+                for path in leads:
+                    if path in inventory and path not in paths and path not in historical:
+                        historical.append(path)
+    interleaved=[]
+    for i in range(max(len(combined),len(historical))):
+        if i<len(combined):
+            interleaved.append(combined[i])
+        if i<len(historical):
+            interleaved.append(historical[i])
+    global_leads=list(dict.fromkeys(interleaved))[:4]
     paths+=global_leads
     # Reuse existing immutable revisions. For a new candidate file, build
     # full-line T1 structure now, without pretending a T1 node is AI summary.
@@ -423,6 +452,8 @@ def knowledge_navigation(repo: Repo, question: str, *,
             "semantic_hints":semantic_hints,
             "aggregate_hints":aggregate_hints,
             "staged_knowledge_leads":[p for p in global_leads if p in staged_leads],
+            "historical_knowledge_leads":{"source_snapshot":previous,"paths":[p for p in global_leads if p in historical],
+                                          "navigation_only":True},
             "citations":[],"fallback_required":not bool(actions),
             "note":"Descendant summaries and raw lexical matches guide source selection; "
                    "only current source read by inference is evidence."}
