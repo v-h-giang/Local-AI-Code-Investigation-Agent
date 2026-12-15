@@ -174,6 +174,51 @@ def summarize_unit(llm, budget, items, *, context, limit, source_lines=False):
     return result
 
 
+def _ensure_staged_search(con):
+    """Index completed leaves in the same version database, including v2 rows."""
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_semantic_segments'").fetchone():
+        return False
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_semantic_segment_search'").fetchone():
+        con.execute("""CREATE VIRTUAL TABLE knowledge_semantic_segment_search
+            USING fts5(summary, tokenize='unicode61')""")
+        con.execute("""INSERT INTO knowledge_semantic_segment_search(rowid,summary)
+            SELECT rowid,summary FROM knowledge_semantic_segments""")
+    return True
+
+
+def search_staged_paths(db_path, snapshot_id, terms, limit=4):
+    """Find distinct file leads from already analyzed, current-snapshot leaves.
+
+    A hit is only a navigation hint. The active semantic revision and source
+    bytes are checked by knowledge_navigation before any reasoning input is used.
+    """
+    tokens=sorted({t for t in terms if isinstance(t,str) and t.isalnum()})[:12]
+    if not tokens or limit<=0:
+        return []
+    expression=" OR ".join('"'+t+'"' for t in tokens)
+    paths=[]
+    seen=set()
+    with closing(sqlite3.connect(db_path)) as con, con:
+        if not _ensure_staged_search(con):
+            return []
+        rows=con.execute("""SELECT s.path
+            FROM knowledge_semantic_segment_search
+            JOIN knowledge_semantic_segments AS s
+              ON s.rowid=knowledge_semantic_segment_search.rowid
+            WHERE knowledge_semantic_segment_search MATCH ?
+              AND s.snapshot_id=?
+            ORDER BY bm25(knowledge_semantic_segment_search),s.path,s.start_line""",
+            (expression,snapshot_id))
+        for (path,) in rows:
+            if path in seen:
+                continue
+            seen.add(path)
+            paths.append(path)
+            if len(paths)>=limit:
+                break
+    return paths
+
+
 def stage_segment(db_path, snapshot_id, revision, path, start, end, summary):
     """Persist a completed leaf, not a completed file. Same version DB."""
     with closing(sqlite3.connect(db_path)) as con, con:
@@ -182,8 +227,12 @@ def stage_segment(db_path, snapshot_id, revision, path, start, end, summary):
             start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, summary TEXT NOT NULL,
             PRIMARY KEY(snapshot_id,revision,path,start_line,end_line),
             FOREIGN KEY(snapshot_id,path) REFERENCES snapshot_files(snapshot_id,path))""")
-        con.execute("INSERT OR IGNORE INTO knowledge_semantic_segments VALUES (?,?,?,?,?,?)",
+        _ensure_staged_search(con)
+        cur=con.execute("INSERT OR IGNORE INTO knowledge_semantic_segments VALUES (?,?,?,?,?,?)",
                     (snapshot_id,revision,path,start,end,summary))
+        if cur.rowcount:
+            con.execute("INSERT INTO knowledge_semantic_segment_search(rowid,summary) VALUES (?,?)",
+                        (cur.lastrowid,summary))
 
 
 def staged_segments(db_path, snapshot_id, revision, path):
