@@ -11,8 +11,8 @@ from code_intelligence import build_intelligence
 from context_inference import synthesize
 from hierarchical_knowledge import build_snapshot_tree
 from historical_feedback import HistoricalFeedback
-from knowledge_investigation import knowledge_navigation
-from knowledge_semantics import staged_segments
+from knowledge_investigation import knowledge_navigation, semantic_anchor_windows
+from knowledge_semantics import staged_segments, search_staged_paths, stage_segment
 from model_context_budget import ModelContextBudget
 from repository_knowledge_tree import RepositoryKnowledgeTree
 from source_partitions import semantic_snapshot_structure
@@ -138,6 +138,70 @@ class SemanticReasoningTests(unittest.TestCase):
         self.assertGreater(b["semantic_cache_hits"],0)
         self.assertIn("sum(values)",self.store.read_raw(self.sid,"logic.py").decode())
         self.assertIn("max(values)",self.store.read_raw(current,"logic.py").decode())
+
+
+    def test_staged_search_migrates_old_rows_and_is_snapshot_specific(self):
+        with closing(sqlite3.connect(self.db)) as con, con:
+            con.execute("""CREATE TABLE knowledge_semantic_segments(
+                snapshot_id INTEGER, revision TEXT, path TEXT, start_line INTEGER,
+                end_line INTEGER, summary TEXT,
+                PRIMARY KEY(snapshot_id,revision,path,start_line,end_line))""")
+            con.execute("INSERT INTO knowledge_semantic_segments VALUES (?,?,?,?,?,?)",
+                (self.sid,"old","logic.py",1,4,"Specialist checkpoint recovery."))
+        self.assertEqual(search_staged_paths(self.db,self.sid,{"checkpoint"}),["logic.py"])
+        self.assertEqual(search_staged_paths(self.db,self.sid,{"checkpoint"},exclude=["logic.py"]),[])
+        self.assertEqual(search_staged_paths(self.db,self.sid+1,{"checkpoint"}),[])
+        stage_segment(self.db,self.sid,"old","logic.py",5,7,"Result aggregation.")
+        stage_segment(self.db,self.sid,"old","logic.py",5,7,"Result aggregation.")
+        self.assertEqual(search_staged_paths(self.db,self.sid,{"aggregation"}),["logic.py"])
+        with closing(sqlite3.connect(self.db)) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM knowledge_semantic_segment_search").fetchone()[0],2)
+
+    def test_second_question_discovers_partial_knowledge_outside_initial_candidates(self):
+        (self.file.parent/"unrelated.py").write_text("x = 1\n",encoding="utf-8")
+        sid=self.store.capture()
+        with patch("knowledge_semantics.model_identity",return_value="fake@digest"):
+            first=knowledge_navigation(self.repo,"checkpoint recovery",snapshot_id=sid,
+                version_db=self.db,candidate_paths=["logic.py"],semantic_llm=self.model,
+                semantic_max_calls=1)
+            self.assertEqual(first["semantic_construction"]["complete_files"],0)
+            self.assertTrue(first["semantic_hints"])
+            before=len(self.model.prompts)
+            second=knowledge_navigation(self.repo,"checkpoint recovery",snapshot_id=sid,
+                version_db=self.db,candidate_paths=["unrelated.py"],semantic_llm=self.model,
+                semantic_max_calls=0)
+            self.assertIn("logic.py",second["staged_knowledge_leads"])
+            self.assertIn("logic.py",second["files_scanned"])
+            self.assertTrue(any(n["path"]=="logic.py" for n in second["semantic_hints"]))
+            self.assertEqual(second["citations"],[])
+            self.assertEqual(len(self.model.prompts),before)
+            self.file.write_text(self.file.read_text()+"\n# changed\n",encoding="utf-8")
+            new_sid=self.store.capture()
+            third=knowledge_navigation(self.repo,"checkpoint recovery",snapshot_id=new_sid,
+                version_db=self.db,candidate_paths=["unrelated.py"],semantic_llm=self.model,
+                semantic_max_calls=0)
+            self.assertNotIn("logic.py",third["staged_knowledge_leads"])
+
+    def test_semantic_anchors_trace_only_relevant_in_range_coordinates(self):
+        lines=["pass"]*100
+        nodes=[{"path":"logic.py","start_line":1,"end_line":100,
+            "summary":"Aggregation uses a reducer at logic.py:80. Other behavior at logic.py:3.\n"
+                      "Aggregation at logic.py:999.\nAggregation at other.py:10."}]
+        anchors=semantic_anchor_windows("logic.py",lines,nodes,{"aggregation"})
+        self.assertEqual(len(anchors),1,anchors)
+        self.assertLessEqual(anchors[0]["start_line"],80)
+        self.assertGreaterEqual(anchors[0]["end_line"],80)
+        self.assertEqual(anchors[0]["origin"],"hierarchical-semantic-anchor")
+
+    def test_identical_parent_and_leaf_hints_do_not_repeat_prompt(self):
+        hints=[{"node_id":"file","path":"logic.py","start_line":1,"end_line":7,
+                "summary":"Checkpoint recovery from current snapshot."},
+               {"node_id":"leaf","path":"logic.py","start_line":1,"end_line":4,
+                "summary":"Checkpoint recovery from current snapshot."}]
+        result=synthesize(self.model,"Explain checkpoint recovery","Use raw evidence.",
+            [("logic.py",2,"2 |     def run(self):")],semantic_hints=hints)
+        self.assertEqual(result["semantic_hint_nodes_used"],["leaf"])
+        self.assertEqual(self.model.prompts[0].count("Checkpoint recovery from current snapshot."),1)
 
 
 if __name__=="__main__":
