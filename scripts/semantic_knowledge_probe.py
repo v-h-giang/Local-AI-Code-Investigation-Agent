@@ -24,7 +24,7 @@ from context_inference import source_units, synthesize
 from historical_feedback import HistoricalFeedback
 from knowledge_investigation import knowledge_navigation
 from knowledge_semantics import model_identity
-from semantic_citation_review import review_claims, extract_claims
+from semantic_citation_review import review_claims, extract_references
 from local_workflow import LocalCallBudget, atomic_json
 from source_versions import SourceVersionStore
 from version_citation_guard import audit_version_refs
@@ -152,15 +152,13 @@ def main(argv=None):
                 aggregate_hints=nav.get("aggregate_hints",[]))
             guard=audit_version_refs(repo,sid,result["visible_refs"],version_db=db)
             actual=set(guard["valid_source_refs"])
-            claims=extract_claims(result["answer"],limit=None)
             answer_refs=[]
-            for claim in claims:
-                for ref in claim["refs"]:
-                    lo,hi=ref["start_line"],ref["end_line"]
-                    if 1<=lo<=hi and hi-lo<=100:
-                        answer_refs.extend(ref["path"]+":"+str(n) for n in range(lo,hi+1))
-                    else:
-                        answer_refs.append(ref["ref"])
+            for ref in extract_references(result["answer"]):
+                lo,hi=ref["start_line"],ref["end_line"]
+                if 1<=lo<=hi and hi-lo<=100:
+                    answer_refs.extend(ref["path"]+":"+str(n) for n in range(lo,hi+1))
+                else:
+                    answer_refs.append(ref["ref"])
             row.update(semantic_construction=nav["semantic_construction"],
                        aggregate_hint_nodes_used=result["aggregate_hint_nodes_used"],
                        model_visible_refs=sorted(actual),
