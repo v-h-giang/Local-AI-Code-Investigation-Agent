@@ -305,13 +305,29 @@ def knowledge_navigation(repo: Repo, question: str, *,
     # global leads only; the 12 source/planner candidates remain unchanged.
     historical=[]
     previous=None
+    history_origins={}
     if semantic_llm is not None:
         with closing(sqlite3.connect(tree.path)) as con:
             previous=con.execute("""SELECT MAX(snapshot_id) FROM knowledge_tree_nodes
                 WHERE snapshot_id<? AND trust_tier='T3' AND status='source_bound'""",(sid,)).fetchone()[0]
             inventory={p for (p,) in con.execute("SELECT path FROM snapshot_files WHERE snapshot_id=?",(sid,))}
+        # Explicit human reference choices can refer to a different (not
+        # necessarily earlier) snapshot. They are still only discovery hints.
+        reference_nodes=[]
+        with closing(sqlite3.connect(tree.path)) as con:
+            has_refs=con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_reference_events'").fetchone()
+            if has_refs:
+                con.row_factory=sqlite3.Row
+                reference_nodes=[dict(row) for row in con.execute("""SELECT n.* FROM knowledge_reference_events e
+                    JOIN knowledge_tree_nodes n ON n.node_id=e.node_id
+                    WHERE e.id=(SELECT MAX(p.id) FROM knowledge_reference_events p WHERE p.subject_key=e.subject_key)
+                      AND n.snapshot_id<>?""",(sid,))
+                    if terms & _words((row["path"] or "")+" "+row["summary"])]
+        old_matches=reference_nodes
         if previous is not None:
-            for old in tree.search_nodes(previous," ".join(sorted(terms)),limit=max_hits):
+            old_matches+=tree.search_nodes(previous," ".join(sorted(terms)),limit=max_hits)
+        if old_matches:
+            for old in old_matches:
                 if old.get("trust_tier")!="T3" or old.get("status")!="source_bound":
                     continue
                 if old.get("path"):
@@ -323,6 +339,7 @@ def knowledge_navigation(repo: Repo, question: str, *,
                 for path in leads:
                     if path in inventory and path not in paths and path not in historical:
                         historical.append(path)
+                        history_origins[path]=old["snapshot_id"]
     interleaved=[]
     for i in range(max(len(combined),len(historical))):
         if i<len(combined):
@@ -453,6 +470,7 @@ def knowledge_navigation(repo: Repo, question: str, *,
             "aggregate_hints":aggregate_hints,
             "staged_knowledge_leads":[p for p in global_leads if p in staged_leads],
             "historical_knowledge_leads":{"source_snapshot":previous,"paths":[p for p in global_leads if p in historical],
+                                          "origins":{p:history_origins[p] for p in global_leads if p in history_origins},
                                           "navigation_only":True},
             "citations":[],"fallback_required":not bool(actions),
             "note":"Descendant summaries and raw lexical matches guide source selection; "
