@@ -16,6 +16,7 @@ import sqlite3
 from codebase import Repo
 from repository_knowledge_tree import RepositoryKnowledgeTree
 from source_versions import _decode
+from knowledge_semantics import search_staged_paths
 from context_inference import distinct_windows
 
 STOP={"what","where","when","which","does","how","with","from","that","this",
@@ -92,6 +93,47 @@ def _rank_file(tree, root, lines, terms, semantic_segments=()):
                 break
     ranked.sort(key=lambda pair:(-pair[0],pair[1]["start_line"],pair[1]["end_line"]))
     return [x for _,x in ranked],len(segments)
+
+
+def semantic_anchor_windows(path, lines, nodes, terms):
+    """Trace relevant T3 statements back to bounded current-source regions.
+
+    Summary coordinates are navigation hints only, not evidence. A coordinate
+    outside the node's source range is discarded. Missing coordinates do not
+    suppress the original hierarchy and raw-source retrieval.
+    """
+    ranked=[]
+    seen=set()
+    exact=re.compile(r"(?<![\w./\\-])"+re.escape(path)+r":(\d+)(?!\d)")
+    local=re.compile(r"(?i)\b(?:line|lines|L)\s*(\d+)\b")
+    for node in nodes:
+        lo,hi=node.get("start_line"),node.get("end_line")
+        if type(lo) is not int or type(hi) is not int or not 1<=lo<=hi<=len(lines):
+            continue
+        if node.get("path")!=path:
+            continue
+        for statement in re.split(r"[\n;]+|(?<=[.!?])\s+",str(node.get("summary") or "")):
+            overlap=len(terms & _words(statement))
+            if not overlap:
+                continue
+            numbers=[int(m.group(1)) for m in exact.finditer(statement)]
+            # Bare line references are accepted only inside the node's own
+            # range, and never in a statement that mentions another file.
+            if not re.search(r"[\w./\\-]+\.[A-Za-z0-9]+:\d+",statement):
+                numbers.extend(int(m.group(1)) for m in local.finditer(statement))
+            for number in numbers:
+                if not lo<=number<=hi:
+                    continue
+                start=max(lo,number-16)
+                end=min(hi,start+47)
+                if (start,end) in seen:
+                    continue
+                seen.add((start,end))
+                ranked.append((-overlap,hi-lo,start,end))
+    ranked.sort()
+    return [{"path":path,"start_line":start,"end_line":end,
+             "origin":"hierarchical-semantic-anchor"}
+            for _,_,start,end in ranked]
 
 
 def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
@@ -221,7 +263,18 @@ def knowledge_navigation(repo: Repo, question: str, *,
                     extra.append(child["path"])
     # Keep the four potential global-tree leads that existed with the old
     # eight-file scope, even when four planner-derived files are also present.
-    paths+= [p for p in dict.fromkeys(extra) if p not in paths][:4]
+    # Existing T1/T3 tree matches and completed leaves of unfinished files
+    # share the existing four global lead slots. No larger investigation cap.
+    ordinary=[p for p in dict.fromkeys(extra) if p not in paths]
+    staged_leads=search_staged_paths(tree.path,sid,terms,limit=4,exclude=paths)
+    combined=[]
+    for i in range(max(len(ordinary),len(staged_leads))):
+        if i<len(staged_leads):
+            combined.append(staged_leads[i])
+        if i<len(ordinary):
+            combined.append(ordinary[i])
+    global_leads=list(dict.fromkeys(combined))[:4]
+    paths+=global_leads
     # Reuse existing immutable revisions. For a new candidate file, build
     # full-line T1 structure now, without pretending a T1 node is AI summary.
     roots=_file_roots(tree,sid,paths)
@@ -302,12 +355,14 @@ def knowledge_navigation(repo: Repo, question: str, *,
             if staged:
                 construction["staged_segments"]=len(staged)
                 construction["source_lines_semantic"]=sum(n["end_line"]-n["start_line"]+1 for n in staged)
-            scoped=distinct_windows([],ranked,per_file=per_file,max_windows=per_file)
+            anchors=semantic_anchor_windows(path,lines,learned,scoped_terms)
+            scoped=distinct_windows(anchors,ranked,per_file=per_file,max_windows=per_file)
             scored.extend(scoped)
             scanned[path]={"lines":len(lines),"segments_scanned":count,
                            "root_tier":root["trust_tier"],"windows_selected":len(scoped),
                            "planner_query_used":bool(isinstance(hint,str) and hint.strip()),
-                           "semantic_hint_nodes":len(learned)}
+                           "semantic_hint_nodes":len(learned),
+                           "semantic_anchor_windows":sum(w.get("origin")=="hierarchical-semantic-anchor" for w in scoped)}
             safe.append({k:root[k] for k in ("node_id","parent_id","node_kind","trust_tier",
                         "status","summary","path","start_line","end_line")})
         except (OSError,ValueError,KeyError,sqlite3.Error) as exc:
@@ -321,6 +376,7 @@ def knowledge_navigation(repo: Repo, question: str, *,
             "windows":windows,"files_scanned":scanned,"diagnostics":diagnostics,
             "semantic_construction":semantic_construction,
             "semantic_hints":semantic_hints,
+            "staged_knowledge_leads":[p for p in global_leads if p in staged_leads],
             "citations":[],"fallback_required":not bool(actions),
             "note":"Descendant summaries and raw lexical matches guide source selection; "
                    "only current source read by inference is evidence."}
