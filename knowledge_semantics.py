@@ -179,14 +179,16 @@ def _ensure_staged_search(con):
     if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_semantic_segments'").fetchone():
         return False
     if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_semantic_segment_search'").fetchone():
-        con.execute("""CREATE VIRTUAL TABLE knowledge_semantic_segment_search
+        if not con.in_transaction:
+            con.execute("BEGIN IMMEDIATE")
+        con.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_semantic_segment_search
             USING fts5(summary, tokenize='unicode61')""")
-        con.execute("""INSERT INTO knowledge_semantic_segment_search(rowid,summary)
+        con.execute("""INSERT OR REPLACE INTO knowledge_semantic_segment_search(rowid,summary)
             SELECT rowid,summary FROM knowledge_semantic_segments""")
     return True
 
 
-def search_staged_paths(db_path, snapshot_id, terms, limit=4):
+def search_staged_paths(db_path, snapshot_id, terms, limit=4, exclude=()):
     """Find distinct file leads from already analyzed, current-snapshot leaves.
 
     A hit is only a navigation hint. The active semantic revision and source
@@ -197,7 +199,7 @@ def search_staged_paths(db_path, snapshot_id, terms, limit=4):
         return []
     expression=" OR ".join('"'+t+'"' for t in tokens)
     paths=[]
-    seen=set()
+    seen=set(exclude)
     with closing(sqlite3.connect(db_path)) as con, con:
         if not _ensure_staged_search(con):
             return []
