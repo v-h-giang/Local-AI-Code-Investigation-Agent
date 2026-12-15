@@ -128,7 +128,7 @@ def semantic_snapshot_structure(store: SourceVersionStore, snapshot_id: int, pat
     # declaration rows from older non-Python indexes are just hints.
     parts=partition_source_text(path,snapshot_id,raw,index_entries=groups,max_lines=max_lines)
     if budget is not None:
-        from knowledge_semantics import SYSTEM
+        from knowledge_semantics import SYSTEM, semantic_prompt
         bounded=[]
         for part in parts:
             start=part.start_line
@@ -137,7 +137,7 @@ def semantic_snapshot_structure(store: SourceVersionStore, snapshot_id: int, pat
                 while end<part.end_line:
                     proposed=end+1
                     numbered="\n".join(f"{i} | {lines[i-1]}" for i in range(start,proposed+1))
-                    instruction=SYSTEM+"\nSummarize "+path+f":{start}-{proposed}"+". Return concise factual knowledge.\n"
+                    instruction=SYSTEM+"\n"+semantic_prompt(path+f":{start}-{proposed}",budget)+"\n"
                     if budget.fit(numbered,instruction=instruction).truncated:
                         break
                     end=proposed
