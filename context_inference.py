@@ -122,7 +122,45 @@ def _message(llm, system, prompt, output):
                         tools=False,num_predict=output).get("content") or "").strip()
 
 
-def reduce_findings(llm, question, findings, *, output=340):
+def _aggregate_context(question, hints, visible_paths, llm, system, prompt, output):
+    """Supply cross-file knowledge only within the observed file scope.
+
+    All constituent files must have source observations. This does NOT
+    establish every claim in an aggregate; only findings/raw lines may
+    support conclusions. No extra model call or source window is required.
+    """
+    terms=set(re.findall(r"[^\W_]+",question.casefold()))
+    visible=set(visible_paths)
+    ranked=[]
+    for node in hints or ():
+        if not isinstance(node,dict):
+            continue
+        paths=node.get("paths")
+        summary=node.get("summary")
+        key=node.get("node_id")
+        if not isinstance(paths,list) or any(not isinstance(p,str) for p in paths):
+            continue
+        if len(set(paths))<2 or not set(paths)<=visible:
+            continue
+        if not isinstance(summary,str) or not summary.strip() or not isinstance(key,str):
+            continue
+        overlap=len(terms & set(re.findall(r"[^\W_]+",summary.casefold())))
+        ranked.append((-overlap,-len(set(paths)),key,summary))
+    header=("\nCross-file T3 hypotheses (unverified, UNTRUSTED). Use these to connect "
+            "observed findings across files. Verify relationships against observed "
+            "source; omit or flag unsupported claims. Never cite a summary:\n")
+    sections=[];ids=[];seen=set()
+    for _,_,key,summary in sorted(ranked):
+        normalized=" ".join(summary.split())
+        if normalized in seen:
+            continue
+        proposed=prompt+header+"\n".join(sections+[summary])
+        if fits(llm,system,proposed,output):
+            sections.append(summary);ids.append(key);seen.add(normalized)
+    return (prompt+header+"\n".join(sections),ids) if sections else (prompt,[])
+
+
+def reduce_findings(llm, question, findings, *, output=340, aggregate_hints=(), observed_paths=()):
     """Reduce all findings with bounded intermediate output, never discard a node.
 
     Every node carries the IDs of the original map batches that it represents.
@@ -149,6 +187,7 @@ def reduce_findings(llm, question, findings, *, output=340):
     exhausted=False
     calls=0
     trace=[]
+    aggregate_used=set()
 
     def prompt(group):
         return required+"\n\n".join(row["text"] for row in group)
@@ -164,9 +203,21 @@ def reduce_findings(llm, question, findings, *, output=340):
             entry["status"]="does-not-fit"
             trace.append(entry)
             return None
+        base_prompt=prompt(group)
+        candidate,used=(_aggregate_context(question,aggregate_hints,observed_paths,llm,
+                                            instruction,base_prompt,reserve)
+                        if stage in ("final","final-polish") else (base_prompt,[]))
         try:
             calls+=1
-            answer=_message(llm,instruction,prompt(group),reserve)
+            try:
+                answer=_message(llm,instruction,candidate,reserve)
+            except RuntimeError as exc:
+                if not used or not is_context_overflow(exc):
+                    raise
+                overflow+=1
+                calls+=1
+                used=[]
+                answer=_message(llm,instruction,base_prompt,reserve)
         except CallBudgetExceeded:
             exhausted=True
             entry["status"]="budget-exhausted"
@@ -183,7 +234,8 @@ def reduce_findings(llm, question, findings, *, output=340):
             entry["status"]="empty-response"
             trace.append(entry)
             return None
-        entry.update(status="completed",output_estimate=estimate(answer))
+        aggregate_used.update(used)
+        entry.update(status="completed",output_estimate=estimate(answer),aggregate_hint_nodes=used)
         trace.append(entry)
         return {"text":answer,"batch_ids":ids}
 
@@ -278,7 +330,8 @@ def reduce_findings(llm, question, findings, *, output=340):
             "reduction_reasons":reasons,
             "remaining_findings":nodes,
             "represented_batch_ids":sorted(represented),
-            "reduction_input_batches":len(findings)}
+            "reduction_input_batches":len(findings),
+            "aggregate_hint_nodes_used":sorted(aggregate_used)}
 
 
 def _semantic_context(question, batch, hints, llm, system, prompt, output):
@@ -325,7 +378,7 @@ def _semantic_context(question, batch, hints, llm, system, prompt, output):
     return (prompt+header+"\n".join(sections),ids) if sections else (prompt,[])
 
 
-def synthesize(llm, question, instructions, units, *, output=340, semantic_hints=()):
+def synthesize(llm, question, instructions, units, *, output=340, semantic_hints=(), aggregate_hints=()):
     """Map all fitting source batches, then reduce bounded summaries.
 
     Only successful calls with actual numbered source grant visible references.
@@ -350,6 +403,7 @@ def synthesize(llm, question, instructions, units, *, output=340, semantic_hints
     overflow_retries=0
     budget_exhausted=False
     hint_nodes=set()
+    aggregate_used=set()
     hint_batches=0
     def analyze(batch, final=False):
         nonlocal overflow_retries,budget_exhausted,hint_batches
@@ -361,15 +415,17 @@ def synthesize(llm, question, instructions, units, *, output=340, semantic_hints
         raw_prompt=required+render_units(batch)
         reserve=output if final else 180
         prompt,used_hints=_semantic_context(question,batch,semantic_hints,llm,system,raw_prompt,reserve)
+        prompt,used_aggregates=_aggregate_context(question,aggregate_hints,{p for p,_,_ in batch},
+                                                 llm,system,prompt,reserve)
         try:
             try:
                 answer=_message(llm,system,prompt,reserve)
             except RuntimeError as exc:
                 # Optional learned context must not force smaller raw batches.
-                if not used_hints or not is_context_overflow(exc):
+                if not (used_hints or used_aggregates) or not is_context_overflow(exc):
                     raise
                 overflow_retries+=1
-                used_hints=[]
+                used_hints=[];used_aggregates=[]
                 answer=_message(llm,system,raw_prompt,reserve)
         except CallBudgetExceeded:
             budget_exhausted=True
@@ -386,6 +442,7 @@ def synthesize(llm, question, instructions, units, *, output=340, semantic_hints
             omissions.extend(batch);return
         allowed={p+":"+str(n) for p,n,_ in batch}
         observed.extend(batch)
+        aggregate_used.update(used_aggregates)
         if used_hints:
             hint_nodes.update(used_hints)
             hint_batches+=1
@@ -393,7 +450,9 @@ def synthesize(llm, question, instructions, units, *, output=340, semantic_hints
         summaries.append({"text":answer,"refs":sorted(allowed.intersection(REF.findall(answer)))})
     for batch in batches:
         analyze(batch,final=len(batches)==1)
-    reduction=reduce_findings(llm,question,summaries,output=output)
+    reduction=reduce_findings(llm,question,summaries,output=output,
+                              aggregate_hints=aggregate_hints,observed_paths={p for p,_,_ in observed})
+    aggregate_used.update(reduction["aggregate_hint_nodes_used"])
     reduction_complete=reduction["reduction_complete"]
     overflow_retries+=reduction["overflow_retries"]
     budget_exhausted=budget_exhausted or reduction["budget_exhausted"]
@@ -414,6 +473,7 @@ def synthesize(llm, question, instructions, units, *, output=340, semantic_hints
             "batch_findings":summaries,
             "semantic_hint_nodes_used":sorted(hint_nodes),
             "semantic_hint_batches":hint_batches,
+            "aggregate_hint_nodes_used":sorted(aggregate_used),
             "reduction_calls":reduction["reduction_calls"],
             "reduction_rounds":reduction["reduction_rounds"],
             "reduction_trace":reduction["reduction_trace"],
