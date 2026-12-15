@@ -21,6 +21,25 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def map_source_range(a, b, lo, hi):
+    """Map an A line range to a B candidate span, never a semantic equivalence."""
+    from difflib import SequenceMatcher
+    if type(lo) is not int or type(hi) is not int or not 1<=lo<=hi<=len(a):
+        return None
+    spans=[]
+    for tag,i,j,k,l in SequenceMatcher(None,a,b,autojunk=False).get_opcodes():
+        if tag=="insert":
+            if lo-1<i<hi:
+                spans.append((k,l))
+        elif i<hi and lo-1<j:
+            if tag=="equal":
+                spans.append((k+max(i,lo-1)-i,k+min(j,hi)-i))
+            elif tag=="replace":
+                spans.append((k,l))
+    spans=[(k,l) for k,l in spans if k<l]
+    return (min(k for k,_ in spans)+1,max(l for _,l in spans)) if spans else None
+
+
 class HistoricalFeedback:
     def __init__(self, repo: Repo, version_db: str | Path | None = None):
         self.tree = RepositoryKnowledgeTree(repo, version_db)
@@ -296,7 +315,6 @@ class HistoricalFeedback:
         require verbatim quotes in both versions, and never finalize a conflict.
         Large/missing/ambiguous ranges remain explicitly unresolved.
         """
-        from difflib import SequenceMatcher
         from context_inference import fits
         from local_workflow import json_object
         scoped=set(paths)
@@ -351,20 +369,10 @@ class HistoricalFeedback:
                     continue
                 # Map the old evidence range into the new file without assuming
                 # unchanged line numbers. A whole replaced opcode is included.
-                spans=[]
-                for tag,i,j,k,l in SequenceMatcher(None,a,b,autojunk=False).get_opcodes():
-                    if tag=="insert":
-                        if lo-1<i<hi:
-                            spans.append((k,l))
-                    elif i<hi and lo-1<j:
-                        if tag=="equal":
-                            spans.append((k+max(i,lo-1)-i,k+min(j,hi)-i))
-                        elif tag=="replace":
-                            spans.append((k,l))
-                spans=[(k,l) for k,l in spans if k<l]
-                if not spans:
+                mapped=map_source_range(a,b,lo,hi)
+                if mapped is None:
                     continue
-                start=min(k for k,_ in spans);end=max(l for _,l in spans)
+                start,end=mapped[0]-1,mapped[1]
                 if end-start>48:
                     continue
                 sa="\n".join(a[lo-1:hi]);sb="\n".join(b[start:end])
