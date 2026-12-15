@@ -1,6 +1,83 @@
-# Repository Knowledge Pipeline — M2/M3 (opt-in)
+# Repository Knowledge Pipeline — current runtime and historical tests
+
+## Luồng chạy hiện tại (2026-12-16)
+
+Các mục 1–5 bên dưới giữ hướng dẫn và kết quả thử nghiệm lịch sử; các mặc định
+cũ được thay thế bởi phần này cho semantic_agent.py trên nhánh
+feature/repository-knowledge-versioning.
+
+- Hybrid, Structure MMR, Multi-window P1.5, Hierarchical Retrieval, Context
+  Packing/Compaction, Claim Audit, Version Guard, T3 Knowledge, Knowledge
+  Feedback, Versioned Intelligence và Semantic Citation Review mặc định ON.
+  Explicit environment overrides vẫn được tôn trọng. Context 2048, tổng
+  max_llm_calls 80 và T3 max_calls 16 (không vượt 1/4 ngân sách còn lại).
+- T3 đọc đầy đủ từng file theo các segment và lưu các phần đã hoàn thành
+  trong version database hiện có. File T3 hoàn chỉnh cần tất cả segment và
+  parent trong scope. Module/project aggregate liên kết các file đã học,
+  ghi rõ số file đã học/tổng file, không đồng nhất với toàn repository.
+- T3 module/project là giả thuyết hỗ trợ suy luận liên file, chỉ đưa vào
+  prompt khi mọi file thuộc scope của summary có source được quan sát
+  trong batch hoặc các findings. Không cấp citation từ summary; fallback
+  raw retrieval/P1.5 và các raw source batches vẫn được giữ.
+- Tri thức A có thể tìm file ở B. Khoảng dòng A được map sang range B chỉ
+  làm đầu mối; phải đọc source B. Paired historical model review dùng exact
+  quote của cả A và B, không tự resolve conflict hoặc chọn version chuẩn.
+  Queue chỉ chuyển rebuilt_pending_review khi current T3 đã publish và
+  bao phủ scope; file bị xóa được ghi blocked_deleted_source.
+- Semantic citation review chỉ kiểm tra claim với source thuộc snapshot
+  điều tra và (trong context pipeline) từng dòng thật sự model-visible.
+  Model review không phải independent Answer Correctness. Các claim vượt
+  giới hạn review phải hiện trạng thái chưa chấm; không tự ghi verified.
+
+### Kiểm thử nghiệm thu nhỏ (Linux/Codex Cloud hoặc Windows)
+
+Từ root repo, có Python 3 và Ollama localhost với Nemotron mặc định:
+
+    python3 -m unittest discover -s tests -v
+    python3 scripts/semantic_knowledge_probe.py
+    python3 scripts/semantic_knowledge_probe.py --multi-file
+
+Windows dùng .venv\Scripts\python.exe thay python3. Không cần chạy full20.
+Mỗi probe tạo fixture riêng (không sửa codebase người dùng), tự tạo thư mục
+benchmark/results/semantic_knowledge_probe_* và probe.json. Single-file
+A1/A2/B1 kiểm tra full-file T3, warm reuse và thay đổi sum -> max; multi-file
+kiểm tra thêm module/project tích hợp, cross-file reasoning, source evidence,
+scope và lịch sử A/B. Báo cáo lưu SHA, model digest nếu truy được, source
+fixture A/B, actual answers, model-visible refs và structural checks.
+Structural PASS chưa đồng nghĩa semantic correctness PASS. Nếu thiếu Ollama
+hoặc model, ghi blocker; không thay bằng mock rồi gọi đó là real-model test.
+
+Độc lập chấm các câu trả lời benchmark đã có (không gọi Ollama lại):
+
+    python3 benchmark/answer_rubric.py prepare benchmark/results/<run-id>
+    python3 benchmark/answer_rubric.py score benchmark/results/<run-id>/answer_rubric.json
+
+Reviewer chấm từng gold_claim supported/partial/missing/contradicted và
+ghi rationale dựa trên source; weight theo dataset, critical claim chưa
+được hỗ trợ phải được ghi riêng. Không tính case chưa có machine answer
+là observed-answer grade; báo cáo review coverage và giữ all-cases
+correctness null nếu chưa chấm đầy đủ. Dataset không có gold_claims cần
+chấm thủ công theo rubric riêng. Không tự overwrite packet đã chấm.
+
+Chọn tri thức tham chiếu theo chức năng bằng CLI hiện có:
+
+    python3 knowledge_cli.py --project PATH --history-db DB references
+    python3 knowledge_cli.py --project PATH --history-db DB reference-choose --subject FUNCTION --node-id NODE --reason "Reviewer rationale"
+
+NODE phải là T3 source_bound có evidence, lựa chọn do người đánh giá
+chủ động, lưu lịch sử; không có nghĩa semantic claim verified.
+compare_latest xem snapshot gần nhất chỉ là triage, đồng thời so sánh
+các lựa chọn reference đã được phê duyệt dù không thuộc snapshot mới nhất.
+
+Giới hạn chưa nghiệm thu: exact pre-inference tokenizer chưa tích hợp;
+khả năng giữ đầy đủ semantic facts, giảm tổng raw analysis và full20
+quality gate cần kết quả Nemotron thật. Source embedding archive cũ vẫn
+hỗ trợ chế độ opt-in; chưa mở embedding riêng cho T3. Directory module
+là ranh giới kỹ thuật, không mặc nhiên đúng ranh giới nghiệp vụ.
 
 ## Mục lục
+
+- [Luồng chạy hiện tại](#luồng-chạy-hiện-tại-2026-12-16)
 
 - [1. Kiến trúc](#1-kiến-trúc)
 - [2. Kiểm thử Debian](#2-kiểm-thử-debian)
