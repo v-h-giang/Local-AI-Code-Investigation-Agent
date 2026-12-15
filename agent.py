@@ -338,8 +338,11 @@ def main(argv=None):
                             try:
                                 reviewer=HistoricalFeedback(repo,version_db)
                                 comparison=reviewer.compare_latest(current)
+                                construction=(result.get('knowledge_tree_navigation') or {}).get('semantic_construction') or {}
+                                refresh=reviewer.reconcile_current(current,construction)
                                 result['investigation_feedback']=reviewer.feedback(current)
                                 result['investigation_feedback']['comparison']=comparison
+                                result['investigation_feedback']['refresh']=refresh
                             except (OSError,ValueError,RuntimeError,sqlite3.Error) as exc:
                                 result['investigation_feedback']={
                                     'target_snapshot':current,'semantic_verification':False,
@@ -349,13 +352,37 @@ def main(argv=None):
                         from source_versions import SourceVersionStore
                         version_db=os.environ.get('LOCAL_CODE_AGENT_VERSION_DB') or None
                         snapshot=(source_context or {}).get('version_history') or {}
-                        snapshot_id=snapshot.get('snapshot_id')
+                        snapshot_id=(result.get('source_version_guard') or {}).get('snapshot_id')
                         if snapshot_id is None:
-                            snapshot_id=SourceVersionStore(repo,version_db).capture()
-                        result['semantic_citation_review']=review_claims(
-                            repo,snapshot_id,answer=str(result.get('answer') or ''),
-                            llm=llm,version_db=version_db,num_ctx=a.num_ctx,
-                            max_claims=4)
+                            snapshot_id=(result.get('knowledge_tree_navigation') or {}).get('snapshot_id')
+                        if snapshot_id is None:
+                            snapshot_id=snapshot.get('snapshot_id')
+                        # Never recapture B at review time and silently attach
+                        # a potentially different source version to the answer.
+                        if snapshot_id is None:
+                            result['semantic_citation_review']={'status':'unreviewed-no-investigation-snapshot',
+                                                               'semantic_entailment_verified':False}
+                        else:
+                            result['semantic_citation_review']=review_claims(
+                                repo,snapshot_id,answer=str(result.get('answer') or ''),
+                                llm=llm,version_db=version_db,num_ctx=a.num_ctx,
+                                max_claims=4,allowed_refs=result.get('model_visible_refs'))
+                    feedback=result.get('investigation_feedback')
+                    if isinstance(feedback,dict) and not feedback.get('error') and llm is not None:
+                        navigation=result.get('knowledge_tree_navigation') or {}
+                        construction=navigation.get('semantic_construction') or {}
+                        scope=(result.get('file_discovery') or {}).get('source_scope_paths') or []
+                        remaining=max(0,llm.max_calls-llm.calls_used)
+                        try:
+                            feedback['paired_model_review']=reviewer.review_pending(
+                                feedback['target_snapshot'],llm,paths=scope,
+                                model_identity=construction.get('model_identity'),
+                                max_calls=min(2,remaining))
+                        except (ValueError,RuntimeError,OSError,sqlite3.Error) as exc:
+                            feedback['paired_model_review']={'error':str(exc)[:240],
+                                                             'semantic_verification':False}
+                    if llm is not None:
+                        result['workflow_usage']=llm.usage()
                 from investigation_report import write_investigation
                 answer_status=result.get('answer_status')
                 effective_status=('insufficient-evidence' if answer_status=='insufficient-evidence'
