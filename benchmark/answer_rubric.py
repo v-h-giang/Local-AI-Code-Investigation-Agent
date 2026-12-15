@@ -7,6 +7,7 @@ kept separate from retrieval metrics and the agent's own semantic judge.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 from pathlib import Path
 import math
@@ -20,18 +21,26 @@ def prepare(run_dir,dataset=DATASET):
     cases={row["id"]:row for row in
            (json.loads(line) for line in Path(dataset).read_text(encoding="utf-8").splitlines()
             if line.strip())}
-    records=json.loads((run_dir/"results.json").read_text(encoding="utf-8"))
+    records={r["id"]:r for r in json.loads((run_dir/"results.json").read_text(encoding="utf-8"))}
+    template=run_dir/"review_template.csv"
+    if template.is_file():
+        with template.open(newline="",encoding="utf-8-sig") as file:
+            selected=[r["id"] for r in csv.DictReader(file)]
+    else:
+        selected=list(records)
     config=json.loads((run_dir/"run_config.json").read_text(encoding="utf-8"))
     output={"schema":"independent-answer-rubric-v1","run":run_dir.name,"run_config":config,
             "note":"Grade the saved answer against source and the dataset claims; not the agent's retrieval score.",
-            "cases":[]}
-    for record in records:
-        case=cases[record["id"]]
-        # Keep the full saved answer from the machine record where available.
+            "selection_known":template.is_file(),"cases":[]}
+    for case_id in selected:
+        case=cases[case_id]
+        record=records.get(case_id,{})
+        # The runner stores a bounded answer_text excerpt (up to 12k chars).
         answer=record.get("answer_text") or ""
         output["cases"].append({
             "id":case["id"],"question":case["question"],"expected_behavior":case.get("expected_behavior"),
             "answerability":case.get("answerability"),"answer":answer,
+            "gold_answer":case.get("gold_answer"),
             "machine_result_available":bool(record.get("machine_result_available")),
             "gold_spans":case.get("gold_spans",[]),
             "claims":[{**claim,"grade":None,"rationale":""} for claim in case.get("gold_claims",[])],
@@ -85,7 +94,8 @@ def score(packet):
             "graded_claim_weight":graded_weight,"total_claim_weight":total,
             "review_coverage":round(graded_weight/total,4) if total else None,
             "weighted_correctness_on_graded_claims":round(weighted/graded_weight,4) if graded_weight else None,
-            "weighted_correctness_all":round(weighted/total,4) if total and reviewed==len(cases) else None,
+            "weighted_correctness_all":round(weighted/total,4) if total and reviewed==len(cases) and packet.get("selection_known") else None,
+            "cases_without_gold_claims":sum(not case["claims"] for case in cases),
             "critical_claims_not_supported":critical_missing,
             "cases_detail":out,"independent_semantic_review_required":True}
 
