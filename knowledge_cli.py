@@ -71,6 +71,12 @@ def main(argv=None):
     decide.add_argument("--status",required=True,choices=("acknowledged","resolved","dismissed"))
     decide.add_argument("--reason",required=True)
 
+    reference=sub.add_parser("reference-choose",help="Record explicit human-approved reference, not a verified claim")
+    reference.add_argument("--subject",required=True)
+    reference.add_argument("--node-id",required=True)
+    reference.add_argument("--reason",required=True)
+    sub.add_parser("references",help="List active human-approved references")
+
     a=p.parse_args(argv)
     repo=Repo(a.project)
     store=SourceVersionStore(repo,a.history_db)
@@ -139,6 +145,10 @@ def main(argv=None):
             result=review_claims(
                 repo,a.snapshot_id,version_db=a.history_db,
                 answer=source,llm=llm,num_ctx=a.num_ctx,max_claims=a.max_claims)
+    elif a.command=="reference-choose":
+        result=HistoricalFeedback(repo,a.history_db).approve_reference(a.subject,a.node_id,a.reason)
+    elif a.command=="references":
+        result=HistoricalFeedback(repo,a.history_db).references()
     elif a.command=="decision":
         tool=HistoricalFeedback(repo,a.history_db)
         tool.decide(a.conflict_id,a.status,a.reason)
