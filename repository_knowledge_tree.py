@@ -39,6 +39,12 @@ class RepositoryKnowledgeTree:
                     path TEXT, start_line INTEGER, end_line INTEGER);
                 CREATE INDEX IF NOT EXISTS knowledge_tree_parent_idx
                     ON knowledge_tree_nodes(snapshot_id,parent_id);
+                -- An aggregate references already published immutable children.
+                -- Do not move the child out of its original file revision.
+                CREATE TABLE IF NOT EXISTS knowledge_aggregate_children (
+                    parent_id TEXT NOT NULL REFERENCES knowledge_tree_nodes(node_id),
+                    child_id TEXT NOT NULL REFERENCES knowledge_tree_nodes(node_id),
+                    PRIMARY KEY(parent_id,child_id));
                 CREATE TABLE IF NOT EXISTS knowledge_evidence (
                     node_id TEXT NOT NULL REFERENCES knowledge_tree_nodes(node_id),
                     path TEXT NOT NULL,
@@ -98,7 +104,8 @@ class RepositoryKnowledgeTree:
                  trust_tier: str, summary: str, parent_id: str | None = None,
                  path: str | None = None, start_line: int | None = None,
                  end_line: int | None = None, evidence: list[dict] | None = None,
-                 status: str = 'pending', max_summary_chars: int = 3000) -> None:
+                 status: str = 'pending', max_summary_chars: int = 3000,
+                 linked_child_ids: list[str] | None = None) -> None:
         """Append a node; never silently replace an existing summary."""
         if (not isinstance(node_id, str) or not node_id.strip()
                 or not isinstance(node_kind, str) or not node_kind.strip()
@@ -136,6 +143,19 @@ class RepositoryKnowledgeTree:
             checked = [self._check_range(con, snapshot_id, ev) for ev in evidence]
             if path is not None and any(ev[0] != path or ev[1] < start_line or ev[2] > end_line for ev in checked):
                 raise ValueError('Node evidence exceeds the node source range')
+            links=list(dict.fromkeys(linked_child_ids or ()))
+            if links:
+                if node_kind not in ('module','project') or trust_tier!='T3' or status!='source_bound' or path is not None:
+                    raise ValueError('Linked children require a source-bound semantic aggregate')
+                child_kind='file' if node_kind=='module' else 'module'
+                linked_refs=set()
+                for child in links:
+                    row=con.execute("SELECT snapshot_id,node_kind,trust_tier,status FROM knowledge_tree_nodes WHERE node_id=?",(child,)).fetchone()
+                    if row!=(snapshot_id,child_kind,'T3','source_bound'):
+                        raise ValueError('Aggregate child must be source-bound T3 in the same snapshot')
+                    linked_refs.update(con.execute("SELECT path,start_line,end_line,index_entry_id FROM knowledge_evidence WHERE node_id=?",(child,)))
+                if not linked_refs or linked_refs!=set(checked):
+                    raise ValueError('Aggregate evidence must equal linked child evidence')
             with con:
                 con.execute('''INSERT INTO knowledge_tree_nodes
                     (node_id,snapshot_id,parent_id,node_kind,trust_tier,status,
@@ -145,6 +165,8 @@ class RepositoryKnowledgeTree:
                 con.executemany('''INSERT INTO knowledge_evidence
                     (node_id,path,start_line,end_line,index_entry_id)
                     VALUES (?,?,?,?,?)''', [(node_id,*ev) for ev in checked])
+                con.executemany("INSERT INTO knowledge_aggregate_children VALUES (?,?)",
+                                [(node_id,child) for child in links])
                 node_rowid = con.execute(
                     'SELECT rowid FROM knowledge_tree_nodes WHERE node_id=?',
                     (node_id,)).fetchone()[0]
@@ -211,7 +233,8 @@ class RepositoryKnowledgeTree:
         with closing(sqlite3.connect(self.path)) as con:
             con.row_factory = sqlite3.Row
             return [dict(row) for row in con.execute('''SELECT * FROM knowledge_tree_nodes
-                WHERE parent_id=? ORDER BY path,start_line,node_id''', (node_id,))]
+                WHERE parent_id=? OR node_id IN (SELECT child_id FROM knowledge_aggregate_children WHERE parent_id=?)
+                ORDER BY path,start_line,node_id''', (node_id,node_id))]
 
     def source_refs(self, node_id: str) -> list[dict]:
         with closing(sqlite3.connect(self.path)) as con:
