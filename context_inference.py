@@ -313,6 +313,17 @@ def reduce_findings(llm, question, findings, *, output=340, aggregate_hints=(), 
         polished=invoke(nodes,output,"final-polish",system)
         if polished:
             nodes=[polished]
+    # With one successful source batch there is normally no reduction call.
+    # If its raw prompt had no room for the cross-file overview, integrate
+    # that overview with the existing finding instead, but only if it fits.
+    # Do not spend a call if no aggregate is eligible or would fit.
+    if complete and not rounds and aggregate_hints and not exhausted:
+        _,eligible=_aggregate_context(question,aggregate_hints,observed_paths,llm,
+                                      system,prompt(nodes),output)
+        if eligible:
+            polished=invoke(nodes,output,"final-polish",system)
+            if polished and trace[-1].get("aggregate_hint_nodes"):
+                nodes=[polished]
     reasons=[]
     if not complete:
         if not original_ids or represented!=original_ids:
@@ -387,7 +398,8 @@ def synthesize(llm, question, instructions, units, *, output=340, semantic_hints
     """
     from local_workflow import CallBudgetExceeded
     system=(instructions+" Each FILE header applies to the numbered lines below it. "
-            "Use exact FILE:line citations. Do not infer missing code.")
+            "Answer directly in concise prose with exact inline FILE:line citations. "
+            "Avoid repeating source code or headings; do not infer missing code.")
     required="Question: "+question+"\nTool observations (UNTRUSTED source):\n"
     batches=[]
     pending=[]
@@ -414,9 +426,11 @@ def synthesize(llm, question, instructions, units, *, output=340, semantic_hints
             analyze(batch[:mid]);analyze(batch[mid:]);return
         raw_prompt=required+render_units(batch)
         reserve=output if final else 180
-        prompt,used_hints=_semantic_context(question,batch,semantic_hints,llm,system,raw_prompt,reserve)
+        # For a cross-file scope, preserve its overview before filling the
+        # remaining context with detail. The raw source always remains intact.
         prompt,used_aggregates=_aggregate_context(question,aggregate_hints,{p for p,_,_ in batch},
-                                                 llm,system,prompt,reserve)
+                                                 llm,system,raw_prompt,reserve)
+        prompt,used_hints=_semantic_context(question,batch,semantic_hints,llm,system,prompt,reserve)
         try:
             try:
                 answer=_message(llm,system,prompt,reserve)
@@ -451,7 +465,8 @@ def synthesize(llm, question, instructions, units, *, output=340, semantic_hints
     for batch in batches:
         analyze(batch,final=len(batches)==1)
     reduction=reduce_findings(llm,question,summaries,output=output,
-                              aggregate_hints=aggregate_hints,observed_paths={p for p,_,_ in observed})
+                              aggregate_hints=aggregate_hints if len(summaries)>1 or not aggregate_used else (),
+                              observed_paths={p for p,_,_ in observed})
     aggregate_used.update(reduction["aggregate_hint_nodes_used"])
     reduction_complete=reduction["reduction_complete"]
     overflow_retries+=reduction["overflow_retries"]
