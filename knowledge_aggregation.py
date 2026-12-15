@@ -14,7 +14,7 @@ import sqlite3
 from knowledge_semantics import SemanticCalls, summarize_unit
 from local_workflow import digest
 
-AGGREGATE_SCHEMA = "integrated-knowledge-v1"
+AGGREGATE_SCHEMA = "integrated-knowledge-v2"
 
 
 def compose_knowledge(tree, snapshot_id, files, llm, budget, identity, max_calls):
@@ -44,7 +44,7 @@ def compose_knowledge(tree, snapshot_id, files, llm, budget, identity, max_calls
         scope={"kind":kind,"name":name,"learned_files":len(paths),
                "snapshot_files":total,"paths":paths}
         prefix=f"Scope: {len(paths)}/{total} source files in {name}. "
-        items=[f"{n.get('path') or n['name']}: {n['summary']}" for n in children]
+        items=[f"Child {n.get('path') or n['name']}: {n['summary']}" for n in children]
         # New snapshots get new nodes. Model output for unchanged source and
         # unchanged child summaries can be reused without mixing citations.
         input_key=digest({"schema":AGGREGATE_SCHEMA,"model":identity,
@@ -67,9 +67,9 @@ def compose_knowledge(tree, snapshot_id, files, llm, budget, identity, max_calls
             else:
                 summary=summarize_unit(calls,budget,items,
                     context=f"{kind} {name}, {len(paths)} of {total} source files. "
-                    "Integrate responsibilities, explicit interactions, dependencies, "
-                    "data flow and control flow across children; distinguish unknown "
-                    "relationships and never imply unlearned files were examined",
+                    "Integrate cross-child calls, data/control flow and responsibilities in a short paragraph. "
+                    "Do not repeat the child-by-child summaries or invent file names/line ranges. "
+                    "Distinguish unknown relationships; do not imply unlearned files were examined",
                     limit=3000-len(prefix))
             summary=prefix+summary
             if len(summary)>3000:
