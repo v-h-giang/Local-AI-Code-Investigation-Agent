@@ -46,7 +46,9 @@ def main(argv=None):
                       'LOCAL_CODE_AGENT_CLAIM_AUDIT',
                       'LOCAL_CODE_AGENT_VERSION_GUARD',
                       'LOCAL_CODE_AGENT_SEMANTIC_KNOWLEDGE',
-                      'LOCAL_CODE_AGENT_KNOWLEDGE_FEEDBACK')
+                      'LOCAL_CODE_AGENT_KNOWLEDGE_FEEDBACK',
+                      'LOCAL_CODE_AGENT_SEMANTIC_CITATION_REVIEW',
+                      'LOCAL_CODE_AGENT_VERSIONED_INTELLIGENCE')
     database = settings.semantic_db or os.environ.get('LOCAL_CODE_AGENT_EMBEDDING_DB')
     if database is None:
         raise SystemExit('Embedding DB is required: --semantic-db or LOCAL_CODE_AGENT_EMBEDDING_DB')
