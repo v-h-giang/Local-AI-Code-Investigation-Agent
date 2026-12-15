@@ -904,7 +904,8 @@ def investigate_iteratively(repo,question,llm,plan,budget=2400,max_steps=4,plann
         units,read_failures=source_units(repo,raw_windows,list(dict.fromkeys(raw_refs+citations)))
         analyzed=synthesize(llm,question,
                             instructions.replace('from Allowed citations','from the numbered source'),units,
-                            semantic_hints=(tree_navigation or {}).get('semantic_hints',()))
+                            semantic_hints=(tree_navigation or {}).get('semantic_hints',()),
+                            aggregate_hints=(tree_navigation or {}).get('aggregate_hints',()))
         analyzed['source_read_failures']=read_failures
         analyzed['partial']=bool(analyzed['partial'] or read_failures or navigation_errors
                                  or (tree_navigation and tree_navigation.get('diagnostics')))
