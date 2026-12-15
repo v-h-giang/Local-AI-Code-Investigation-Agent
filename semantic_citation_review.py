@@ -18,24 +18,50 @@ _CITE=re.compile(r"(?<![\w/])([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):([0-9]+)(?:-([0-9]
 _VALID_VERDICTS={"supported","contradicted","insufficient"}
 
 
-def extract_claims(answer: str, *, limit: int = 8) -> list[dict]:
-    """Split on lines/semicolons, NOT periods in filenames or source refs."""
+def extract_references(text: str) -> list[dict]:
+    """All literal source refs, including citations inside code examples."""
+    return [{"path":m.group(1),"start_line":int(m.group(2)),
+             "end_line":int(m.group(3) or m.group(2)),"ref":m.group(0)}
+            for m in _CITE.finditer(text)]
+
+
+def extract_claims(answer: str, *, limit: int | None = 8) -> list[dict]:
+    """Review substantive prose, not headings, source listings or bare refs.
+
+    Reference validity is audited independently across the entire answer.
+    Uncited prose is retained so skipping formatting cannot hide a claim.
+    """
     if not isinstance(answer,str):
         raise TypeError("Answer must be text")
     chunks=[]
+    fence=None
     for line in answer.splitlines():
-        if line.strip().startswith((chr(96)*3,"|---")):
+        trimmed=line.strip()
+        marker=re.match(r"^(\x60{3,}|~{3,})",trimmed)
+        if marker:
+            char=marker.group(1)[0]
+            if fence is None:
+                fence=char
+            elif fence==char:
+                fence=None
             continue
-        for clause in line.split(";"):
-            statement=clause.strip().lstrip("-*#0123456789. ").strip()
-            if not statement:
+        if fence is not None or re.match(r"^\s*\d+\s*\|",line):
+            continue
+        if not trimmed or re.match(r"^#{1,6}\s+",trimmed) or trimmed.startswith("|---"):
+            continue
+        for clause in trimmed.split(";"):
+            statement=re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+)","",clause.strip()).strip()
+            plain=statement.replace("**","").replace("__","").strip("\x60 ")
+            if not plain or re.fullmatch(r"[\w /-]+:",plain):
                 continue
-            refs=[]
-            for match in _CITE.finditer(statement):
-                lo=int(match.group(2))
-                hi=int(match.group(3)) if match.group(3) else lo
-                refs.append({"path":match.group(1),"start_line":lo,
-                             "end_line":hi,"ref":match.group(0)})
+            if re.fullmatch(r"(?i)FILE:\s*[\w./-]+\.[A-Za-z0-9]+(?::\d+(?:-\d+)?)?",plain):
+                continue
+            refs=extract_references(statement)
+            # A standalone citation is not a factual statement; keep it
+            # in the separate whole-answer reference audit.
+            leftover=_CITE.sub("",plain)
+            if refs and not re.sub(r"(?i)\b(?:FILE|citations?|sources?)\b|[\s:,()\[\].\x60*-]","",leftover):
+                continue
             chunks.append({"statement":statement,"refs":refs})
             if limit is not None and len(chunks)>=limit:
                 return chunks
