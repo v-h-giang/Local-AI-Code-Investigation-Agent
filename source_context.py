@@ -51,11 +51,22 @@ def prepare_source_context(repo, out, *, verbose=True):
     if os.environ.get('LOCAL_CODE_AGENT_VERSIONED_INTELLIGENCE','0')=='1':
         from versioned_intelligence import archive_intelligence
         db_override=os.environ.get('LOCAL_CODE_AGENT_VERSION_DB') or None
-        version_history=archive_intelligence(
-            repo,index['index'],version_db=db_override)
-        from versioned_relations import archive_relations
-        version_history['relation_archive']=archive_relations(
-            repo,index['index'],version_history['snapshot_id'],version_db=db_override)
+        try:
+            version_history=archive_intelligence(repo,index['index'],version_db=db_override)
+        except (ValueError,OSError,sqlite3.Error) as exc:
+            # Existing immutable archives (e.g. pre-AST-range index) must
+            # not be overwritten or silently treated as current T1/T2.
+            from source_versions import SourceVersionStore
+            store=SourceVersionStore(repo,db_override)
+            version_history={"snapshot_id":store.capture(),"status":"index-archive-unavailable",
+                             "database":str(store.db_path),"error":str(exc)[:240]}
+        else:
+            from versioned_relations import archive_relations
+            try:
+                version_history['relation_archive']=archive_relations(
+                    repo,index['index'],version_history['snapshot_id'],version_db=db_override)
+            except (ValueError,OSError,sqlite3.Error) as exc:
+                version_history['relation_archive']={"status":"unavailable","error":str(exc)[:240]}
     with closing(sqlite3.connect(index["index"])) as conn:
         profile_rows=technology_overview(conn,limit=500)
         languages=Counter()
