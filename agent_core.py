@@ -55,7 +55,7 @@ class Ollama:
         self.num_ctx = num_ctx
 
     def call(self, messages: list[dict], tools: bool = True, num_ctx: int | None = None, num_predict: int = 1200) -> dict:
-        payload = {'model':self.model, 'messages':messages, 'stream':False,
+        payload = {'model':self.model, 'messages':[{k:v for k,v in message.items() if k!='_done_reason'} for message in messages], 'stream':False,
                    'options':{'temperature':0.1, 'num_ctx':num_ctx if num_ctx is not None else self.num_ctx, 'num_predict':num_predict}, 'think':False}
         if tools:
             payload['tools'] = TOOL_SCHEMAS
@@ -76,7 +76,10 @@ class Ollama:
             raise OllamaError(f'Ollama /api/chat failed for model {self.model} at {self.host}: {type(e).__name__}: {detail}. {hint}') from e
         if 'message' not in obj:
             raise OllamaError(f'Ollama returned unexpected response: {str(obj)[:400]}')
-        return obj['message']
+        message=dict(obj['message'])
+        if isinstance(obj.get('done_reason'),str):
+            message['_done_reason']=obj['done_reason']
+        return message
 
     def probe(self) -> str:
         # Short generation checks model load, not just HTTP reachability.
