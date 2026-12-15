@@ -253,6 +253,7 @@ class HistoricalFeedback:
             current=set(p for (p,) in con.execute(
                 "SELECT path FROM snapshot_files WHERE snapshot_id=?",(target_snapshot,)))
             completed=set()
+            scopes={"module":[],"project":[]}
             for path,info in (construction.get("files") or {}).items():
                 if not info.get("semantic_complete") or not info.get("revision"):
                     continue
@@ -264,7 +265,18 @@ class HistoricalFeedback:
                     WHERE n.node_id=? AND n.snapshot_id=? AND n.trust_tier='T3'
                       AND r.revision_key=? AND r.complete=1""",(node,target_snapshot,key)).fetchone():
                     completed.add(path)
-            scopes={"module":[],"project":[]}
+                    # Strict single-file revisions also publish scoped module
+                    # and project parents. Validate their real evidence just
+                    # like integrated aggregate nodes, not just file status.
+                    prefix=f"k:{target_snapshot}:{key}:"
+                    for parent,kind in con.execute("""SELECT node_id,node_kind
+                        FROM knowledge_tree_nodes WHERE snapshot_id=? AND trust_tier='T3'
+                        AND status='source_bound' AND node_kind IN ('module','project')
+                        AND substr(node_id,1,?)=?""",(target_snapshot,len(prefix),prefix)):
+                        parent_paths={r[0] for r in con.execute(
+                            "SELECT path FROM knowledge_evidence WHERE node_id=?",(parent,))}
+                        if parent_paths=={path}:
+                            scopes[kind].append(parent_paths)
             aggregation=construction.get("aggregation") or {}
             for item in [*(aggregation.get("modules") or {}).values(),aggregation.get("project")]:
                 if not isinstance(item,dict) or not item.get("node_id"):
