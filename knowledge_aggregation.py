@@ -14,7 +14,7 @@ import sqlite3
 from knowledge_semantics import SemanticCalls, summarize_unit
 from local_workflow import digest
 
-AGGREGATE_SCHEMA = "integrated-knowledge-v3"
+AGGREGATE_SCHEMA = "integrated-knowledge-v4"
 
 
 def compose_knowledge(tree, snapshot_id, files, llm, budget, identity, max_calls):

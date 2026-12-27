@@ -284,6 +284,25 @@ class WholeFileCompletion(unittest.TestCase):
         self.assertTrue(retried["semantic_complete"])
         self.assertEqual(retried["llm_calls"],0)
 
+    def test_semantic_prompt_schema_migration_keeps_old_revision(self):
+        sid = self.capture("logic.sql", "SELECT 1;\n")
+        def learn():
+            return learn_files(self.tree,sid,["logic.sql"],self.model)
+        with patch("knowledge_semantics.SCHEMA", "whole-file-t3-v4"), \
+             patch("knowledge_semantics.INPUT_SCHEMA", "whole-file-t3-v3"):
+            old = learn()
+            self.assertTrue(old["complete"])
+        with closing(sqlite3.connect(self.db)) as con:
+            before = dict(con.execute("SELECT node_id,summary FROM knowledge_tree_nodes"))
+        new = learn()
+        self.assertTrue(new["complete"])
+        self.assertGreater(new["llm_calls"],0)
+        self.assertEqual(learn()["llm_calls"],0)
+        with closing(sqlite3.connect(self.db)) as con:
+            after = dict(con.execute("SELECT node_id,summary FROM knowledge_tree_nodes"))
+        self.assertEqual(before,{k:after[k] for k in before})
+        self.assertGreater(len(after),len(before))
+
     def test_no_warm_reuse_after_live_change_or_missing_evidence(self):
         sid = self.capture("logic.sql","select 1;\n")
         self.assertTrue(learn_files(self.tree,sid,["logic.sql"],self.model)["complete"])
