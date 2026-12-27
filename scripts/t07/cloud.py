@@ -25,6 +25,14 @@ RUNTIME=BASE/"runtime"
 VERSION="0.40.26"
 MODEL="nemotron-3.5-bolt:e4b"
 
+def runtime_environment(runtime):
+    # cloud-init/user-data may have no HOME. Ollama needs a writable home
+    # for its local key/config even when OLLAMA_MODELS is explicitly set.
+    home=(runtime/"home").resolve();home.mkdir(mode=0o700,parents=True,exist_ok=True)
+    return dict(os.environ,HOME=str(home),OLLAMA_NO_CLOUD="1",OLLAMA_HOST="127.0.0.1:11434",
+                OLLAMA_MODELS=str(runtime/"models"),OLLAMA_NUM_PARALLEL="1",OLLAMA_MAX_LOADED_MODELS="1",
+                OLLAMA_KEEP_ALIVE="20m",LLAMA_ARG_CACHE_RAM="128",LLAMA_ARG_CACHE_REUSE="0")
+
 def stage(name):
     STATUS["stage"]=name
     tmp=OUT/"cloud-status.tmp";tmp.write_text(json.dumps(STATUS,indent=2));tmp.replace(OUT/"cloud-status.json")
@@ -91,11 +99,10 @@ def main():
     OUT.mkdir(exist_ok=True,parents=True);RUNTIME.mkdir(exist_ok=True)
     shutil.copyfile(BASE/"input-provenance.json",OUT/"input-provenance.json")
     thread=threading.Thread(target=heartbeat,daemon=True);thread.start();server=None;rc=3
-    env=dict(os.environ,OLLAMA_NO_CLOUD="1",OLLAMA_HOST="127.0.0.1:11434",OLLAMA_MODELS=str(RUNTIME/"models"),
-             OLLAMA_NUM_PARALLEL="1",OLLAMA_MAX_LOADED_MODELS="1",OLLAMA_KEEP_ALIVE="20m",LLAMA_ARG_CACHE_RAM="128",LLAMA_ARG_CACHE_REUSE="0")
     ollama=RUNTIME/"bin/ollama"
     try:
         stage("system")
+        env=runtime_environment(RUNTIME)
         for cmd,file in [(["uname","-a"],"uname.log"),(["lscpu"],"cpu.log"),(["free","-h"],"memory.log"),(["df","-h"],"disk.log")]:run(cmd,file)
         packages=[x for x in ("zstd","python3.11") if not shutil.which(x)]
         if packages:run(["dnf","-y","install",*packages],"install.log")
@@ -109,7 +116,9 @@ def main():
         with (OUT/"ollama.log").open("ab") as fp:
             server=subprocess.Popen([str(ollama),"serve"],env=env,stdout=fp,stderr=subprocess.STDOUT,start_new_session=True)
         for _ in range(60):
-            if STOP.is_set() or server.poll() is not None:raise RuntimeError("Ollama did not start")
+            if STOP.is_set():raise TimeoutError("Spot interruption while starting Ollama")
+            code=server.poll()
+            if code is not None:raise RuntimeError(f"Ollama exited with code {code}; see ollama.log")
             try:
                 with request.urlopen("http://127.0.0.1:11434/api/version",timeout=2) as f:(OUT/"version.json").write_bytes(f.read())
                 break
@@ -123,7 +132,7 @@ def main():
               "--batch",str(CONF["batch"]),"--low-memory","--rounds","5","--cases",*CONF["cases"]],"acceptance.log",env,check=False)
         STATUS["status"]="awaiting_semantic_review" if rc==0 else "incomplete"
     except BaseException as e:
-        STATUS.update(status="error_or_interrupted",error_type=type(e).__name__,error=str(e)[:180])
+        STATUS.update(status="error_or_interrupted",failed_stage=STATUS["stage"],error_type=type(e).__name__,error=str(e)[:180])
     finally:
         STOP.set();kill(server);STATUS["test_exit_code"]=rc;stage("finished")
         thread.join(timeout=50)

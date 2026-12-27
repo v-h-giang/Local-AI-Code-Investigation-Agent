@@ -50,6 +50,8 @@ không cần thiết. Dùng archive mã runtime ở Git HEAD, fixture Microsoft
 pinned và hai script test. Không SSH, không mở inbound, không tạo IAM role.
 EC2 chạy Amazon Linux 2023 x86_64, cài Ollama v0.40.26 và CPU model.
 Bật mmap, tắt draft accelerator, giữ nguyên digest model.
+Worker luôn tạo HOME riêng có quyền ghi tại `/opt/t07-run/runtime/home`
+và truyền cho Ollama serve, pull và harness, kể cả khi cloud-init không có HOME.
 
 ## Debian hiện có
 
@@ -71,6 +73,13 @@ Microsoft/Azure vì chỉ phân tích mã nguồn pinned.
 - Checkpoint.zip upload mỗi khoảng 45 giây; SQLite sử dụng online backup.
   Final.zip upload cuối, local kiểm tra ZIP, tải về rồi terminate và đợi
   terminated; root EBS xóa theo DeleteOnTermination.
+- `Artifact True` chỉ xác nhận đã có final.zip, không phải PASS.
+  Exit code 0 của lần launch/recover yêu cầu EC2 đã terminate, manifest
+  đầy đủ, cloud-status kết thúc thành công và mọi case được yêu cầu đều
+  đạt structural PASS. `semantic_review pending` vẫn cần đối chiếu thủ công.
+  Nếu worker lỗi, file kết quả vẫn được tải và EC2 vẫn được dọn; launcher
+  trả 2. Xem `test_result` trong aws-state.json và `failed_stage`/
+  `error` trong cloud-status.json; nếu lỗi startup xem ollama.log.
 - VM tự poweroff/terminate khi xong và hẹn giờ shutdown ngay khi cloud-init
   bắt đầu. Spot thu hồi sẽ cố lưu phần còn lại. Nếu mất mạng hoặc tắt máy
   trước khi cloud-init chạy thì không bảo đảm deadline tự hủy; kiểm tra AWS

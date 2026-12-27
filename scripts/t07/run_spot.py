@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 from urllib import request
-from zipfile import ZipFile,ZIP_DEFLATED
+from zipfile import ZipFile,ZIP_DEFLATED,BadZipFile
 
 ROOT=Path(__file__).resolve().parents[2]
 BASE="ae2401bc343f6ff56a99c0c9399e4ca295886dff"
@@ -164,6 +164,44 @@ def pull(s3,s,root):
         tmp.replace(p);s["downloaded"][key]=h["ETag"];print("Saved",p,h["ContentLength"],flush=True)
     return (root/"final.zip").is_file()
 
+def inspect_final(root,requested=None):
+    """Downloading a final archive is not evidence of a successful test."""
+    result={"archive_downloaded":(root/"final.zip").is_file(),"structural_pass":False,
+            "semantic_review":"not_run","status":"no_final_archive"}
+    if not result["archive_downloaded"]:return result
+    result["status"]="invalid_or_incomplete_final"
+    try:
+        with ZipFile(root/"final.zip") as z:
+            if z.testzip() is not None:raise ValueError("ZIP CRC check failed")
+            manifest=json.loads(z.read("checkpoint_manifest.json"))
+            if manifest.get("final") is not True or manifest.get("copy_errors")!=[]:
+                raise ValueError("Final manifest is incomplete")
+            cloud=json.loads(z.read("cloud-status.json"))
+            result.update(cloud_status=cloud.get("status"),test_exit_code=cloud.get("test_exit_code"),
+                          failed_stage=cloud.get("failed_stage"),error=cloud.get("error"))
+            if cloud.get("stage")!="finished" or cloud.get("status")!="awaiting_semantic_review" or type(cloud.get("test_exit_code")) is not int or cloud["test_exit_code"]!=0:
+                result["status"]="test_failed_or_interrupted";return result
+            summary=json.loads(z.read("acceptance/summary.json"))
+            names=summary.get("requested")
+            if not isinstance(names,list) or not names or any(n not in ("multi","sql","worker") for n in names):
+                raise ValueError("Invalid requested cases")
+            if requested is not None and set(names)!=set(requested):raise ValueError("Requested cases do not match launch")
+            expected=({"A","B"} if "multi" in names else set())|({n for n in names if n!="multi"})
+            cases=summary.get("cases")
+            if summary.get("status")!="awaiting_semantic_review" or summary.get("structural_pass") is not True or not isinstance(cases,dict) or set(cases)!=expected or any(v is not True for v in cases.values()):
+                raise ValueError("Acceptance summary does not prove all requested structural checks passed")
+            result.update(structural_pass=True,semantic_review="pending",status="awaiting_semantic_review",cases=cases)
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,BadZipFile) as e:
+        result["error"]=str(e)[:180]
+    return result
+
+def record_final(root,s):
+    result=inspect_final(root,s.get("cases"));s["test_result"]=result
+    print("Artifact",result["archive_downloaded"],"test_status",result["status"],
+          "structural_pass",result["structural_pass"],"semantic_review",result["semantic_review"],flush=True)
+    if result.get("error"):print("Test error",result["error"],flush=True)
+    return result["structural_pass"]
+
 def clean_s3(s3,s):
     if not s["bucket_created"] or s.get("bucket_deleted"):return
     for pg in s3.get_paginator("list_objects_v2").paginate(Bucket=s["bucket"]):
@@ -196,7 +234,7 @@ def launch(a,ec2,ssm,s3,account):
     commit,blob,prov=build_bundle(a.repo,a.worker_source)
     run=uuid.uuid4().hex;root=a.out.resolve()/("t07-"+run[:12]);root.mkdir(parents=True);path=root/"aws-state.json"
     s=dict(run=run,profile=a.profile,region=a.region,account=account,bucket="t07-accept-"+run,bucket_created=False,bucket_deleted=False,
-          ids=[],groups=[],downloaded={},commit=commit,uncertain=False,minutes=a.max_minutes,max_price=a.max_price);state_write(path,s)
+          ids=[],groups=[],downloaded={},commit=commit,uncertain=False,minutes=a.max_minutes,max_price=a.max_price,cases=a.cases);state_write(path,s)
     print("Recovery file:",path,flush=True);final=False;terminated=False
     try:
         ami=ssm.get_parameter(Name="/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64")["Parameter"]["Value"]
@@ -252,10 +290,10 @@ def launch(a,ec2,ssm,s3,account):
             if final or (not s["ids"] and not s["uncertain"]):
                 try:clean_s3(s3,s)
                 except Exception as e:print("S3 cleanup",err(e),flush=True)
-        state_write(path,s)
+        passed=record_final(root,s);state_write(path,s)
         print("State",path,"terminated",terminated,"final",final,flush=True)
         if not final and s["bucket_created"] and not s["bucket_deleted"]:print("Partial data kept in S3 for 7 days:",s["bucket"])
-    return 0 if final and terminated else 2
+    return 0 if final and terminated and passed else 2
 
 def recover(a):
     path=a.recover.resolve();s=json.loads(path.read_text())
@@ -272,7 +310,8 @@ def recover(a):
         if s["termination_confirmed"]:
             delete_groups(ec2,s)
             if final:clean_s3(s3,s)
-    state_write(path,s);print("Recovery",path,"final",final,"terminated",s.get("termination_confirmed"));return 0 if final else 2
+    passed=record_final(path.parent,s);state_write(path,s)
+    print("Recovery",path,"final",final,"terminated",s.get("termination_confirmed"));return 0 if final and s.get("termination_confirmed") and passed else 2
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)

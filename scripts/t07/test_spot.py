@@ -4,6 +4,9 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 import json
+import importlib.util
+import os
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -25,7 +28,54 @@ class FakeS3:
     def generate_presigned_url(self,*a,**k):return "https://example.invalid/test"
     def get_object(self,**k):return {"Body":BytesIO(b"probe")}
     def delete_object(self,**k):pass
+def write_archive(root,cloud=None,summary=None,manifest=None):
+    with ZipFile(root/"final.zip","w") as z:
+        z.writestr("checkpoint_manifest.json",json.dumps(manifest if manifest is not None else {"final":True,"copy_errors":[]}))
+        z.writestr("cloud-status.json",json.dumps(cloud if cloud is not None else {"stage":"finished","status":"awaiting_semantic_review","test_exit_code":0}))
+        if summary is not False:
+            z.writestr("acceptance/summary.json",json.dumps(summary if summary is not None else {"status":"awaiting_semantic_review","requested":["multi","sql","worker"],"cases":{"A":True,"B":True,"sql":True,"worker":True},"structural_pass":True}))
+
 class Tests(unittest.TestCase):
+    def test_cloud_home_missing_or_empty(self):
+        spec=importlib.util.spec_from_file_location("t07_cloud",Path(s.__file__).with_name("cloud.py"))
+        cloud=importlib.util.module_from_spec(spec)
+        with patch.object(Path,"read_text",return_value='{"minutes":120}'):
+            spec.loader.exec_module(cloud)
+        for inherited in (None,"","/not-the-worker-home"):
+            with self.subTest(inherited=inherited),tempfile.TemporaryDirectory() as tmp:
+                runtime=Path(tmp)/"runtime"
+                env_base=dict(os.environ);env_base.pop("HOME",None)
+                if inherited is not None:env_base["HOME"]=inherited
+                with patch.dict(os.environ,env_base,clear=True):
+                    env=cloud.runtime_environment(runtime)
+                self.assertEqual(Path(env["HOME"]),runtime.resolve()/"home")
+                self.assertEqual(env["OLLAMA_MODELS"],str(runtime/"models"))
+                self.assertEqual(env["OLLAMA_HOST"],"127.0.0.1:11434")
+                subprocess.run([sys.executable,"-c","import os,pathlib; (pathlib.Path(os.environ['HOME'])/'probe').write_text('ok')"],env=env,check=True)
+                self.assertEqual((runtime/"home"/"probe").read_text(),"ok")
+
+    def test_bad_archive_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/"final.zip").write_bytes(b"bad zip")
+            self.assertFalse(s.inspect_final(root)["structural_pass"])
+
+    def test_incomplete_evidence_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);write_archive(root,summary=False)
+            self.assertFalse(s.inspect_final(root)["structural_pass"])
+            write_archive(root,manifest={"final":True,"copy_errors":[["db.sqlite","Error"]]})
+            self.assertFalse(s.inspect_final(root)["structural_pass"])
+            write_archive(root,summary={"status":"awaiting_semantic_review","structural_pass":True,"requested":["multi","sql","worker"],"cases":{"A":True}})
+            self.assertFalse(s.inspect_final(root)["structural_pass"])
+            write_archive(root)
+            self.assertFalse(s.inspect_final(root,["worker"])["structural_pass"])
+
+    def test_worker_only_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);write_archive(root,summary={"status":"awaiting_semantic_review","structural_pass":True,"requested":["worker"],"cases":{"worker":True}})
+            result=s.inspect_final(root,["worker"])
+            self.assertTrue(result["structural_pass"]);self.assertEqual(result["semantic_review"],"pending")
+
     def test_user_data(self):
         u=s.user_data({"minutes":120,"input_sha256":"a"*64},"https://example.invalid?a=b&c=d","https://example.invalid/log")
         self.assertIn("shutdown -P +120",u);self.assertIn("systemctl poweroff",u);self.assertIn("trap finish EXIT",u)
@@ -38,15 +88,21 @@ class Tests(unittest.TestCase):
         self.assertTrue(opts["BlockDeviceMappings"][0]["Ebs"]["DeleteOnTermination"])
         self.assertEqual(opts["MetadataOptions"]["HttpTokens"],"required")
         self.assertEqual((opts["MinCount"],opts["MaxCount"]),(1,1));self.assertNotIn("IamInstanceProfile",opts)
-    def run_fake(self,pulls):
+    def run_fake(self,pulls,cloud=None):
         with tempfile.TemporaryDirectory() as tmp:
             a=SimpleNamespace(out=Path(tmp),max_price=.25,max_minutes=120,subnet_id=None,instance_types=s.TYPES,min_vcpus=8,launch=True,repo=Path(tmp),worker_source=None,
                   region="ap-northeast-1",profile="GjngLaton",batch=128,cases=["multi","sql","worker"])
             e=FakeEC2();ssm=SimpleNamespace(get_parameter=lambda **k:{"Parameter":{"Value":"ami-test"}})
             def bucket(s3,state,path,region):state["bucket_created"]=True
             def cleanup(s3,state):state["bucket_deleted"]=True
+            pending=iter(pulls)
+            def fake_pull(_s3,state,root):
+                entry=next(pending)
+                if isinstance(entry,BaseException):raise entry
+                if entry:write_archive(root,cloud=cloud,summary=False if cloud else None)
+                return entry
             rows=[{"az":"a","type":"c7i.2xlarge","price":.12,"vpc":"vpc-a","subnet":"subnet-a","memory":16}]
-            with patch.object(s,"offers",return_value=rows),patch.object(s,"build_bundle",return_value=("a"*40,b"x",{})),patch.object(s,"configure_bucket",side_effect=bucket),patch.object(s,"clean_s3",side_effect=cleanup),patch.object(s,"pull",side_effect=pulls),patch.object(s,"instances",return_value=[]),patch.object(s.request,"urlopen",return_value=Mock(__enter__=Mock(return_value=None),__exit__=Mock(return_value=False))),redirect_stdout(StringIO()):
+            with patch.object(s,"offers",return_value=rows),patch.object(s,"build_bundle",return_value=("a"*40,b"x",{})),patch.object(s,"configure_bucket",side_effect=bucket),patch.object(s,"clean_s3",side_effect=cleanup),patch.object(s,"pull",side_effect=fake_pull),patch.object(s,"instances",return_value=[]),patch.object(s.request,"urlopen",return_value=Mock(__enter__=Mock(return_value=None),__exit__=Mock(return_value=False))),redirect_stdout(StringIO()):
                 code=s.launch(a,e,ssm,FakeS3(),"acct")
             state=json.loads(next(Path(tmp).rglob("aws-state.json")).read_text())
             self.assertEqual(e.terminated,["i-example"]);self.assertEqual(e.deleted,["sg-example"])
@@ -54,6 +110,21 @@ class Tests(unittest.TestCase):
             return code,state
     def test_success_cleanup(self):
         code,state=self.run_fake([True,True]);self.assertEqual(code,0);self.assertTrue(state["bucket_deleted"])
+        self.assertTrue(state["test_result"]["structural_pass"]);self.assertEqual(state["test_result"]["semantic_review"],"pending")
+    def test_failed_archive_still_terminates(self):
+        code,state=self.run_fake([True,True],cloud={"stage":"finished","status":"error_or_interrupted","error":"Ollama did not start","error_type":"RuntimeError","test_exit_code":3})
+        self.assertEqual(code,2);self.assertTrue(state["bucket_deleted"])
+        self.assertTrue(state["test_result"]["archive_downloaded"]);self.assertFalse(state["test_result"]["structural_pass"])
+        self.assertEqual(state["test_result"]["status"],"test_failed_or_interrupted")
+        self.assertEqual(state["test_result"]["error"],"Ollama did not start")
+    def test_recover_failed_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);path=root/"aws-state.json"
+            write_archive(root,cloud={"stage":"finished","status":"error_or_interrupted","test_exit_code":3},summary=False)
+            s.state_write(path,{"profile":"GjngLaton","region":"ap-northeast-1","account":"acct","bucket_deleted":True,"termination_confirmed":True,"groups":[],"run":"test"})
+            with patch.object(s,"clients",return_value=(FakeEC2(),None,FakeS3(),"acct")),patch.object(s,"clean_s3"),redirect_stdout(StringIO()):
+                self.assertEqual(s.recover(SimpleNamespace(recover=path,abort=False)),2)
+            self.assertFalse(json.loads(path.read_text())["test_result"]["structural_pass"])
     def test_ctrl_c_cleanup_preserves_checkpoint(self):
         code,state=self.run_fake([KeyboardInterrupt(),False]);self.assertEqual(code,2);self.assertFalse(state["bucket_deleted"])
     def test_preview_no_resources(self):
