@@ -13,6 +13,7 @@ import hashlib
 import re
 import sqlite3
 
+from language_registry import physical_lines
 from codebase import Repo
 from repository_knowledge_tree import RepositoryKnowledgeTree
 from source_versions import _decode
@@ -145,6 +146,7 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
     """
     from hierarchical_knowledge import build_snapshot_tree, _safe_id
     from knowledge_semantics import model_identity, SCHEMA
+    from semantic_hierarchy import audit_file
     from model_context_budget import ModelContextBudget
     from context_inference import estimate
     from semantic_retrieval import source_file_role
@@ -170,7 +172,7 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
     max_lines=96
     # Learn implementation before supporting examples at equal scope. This
     # is only construction order, not a change to the P1.5 source ranking.
-    paths=sorted(paths,key=lambda p:source_file_role(p)!="implementation")
+    paths=sorted(dict.fromkeys(paths),key=lambda p:source_file_role(p)!="implementation")
     requested=set(paths)
     aggregate_roots={}
     with closing(sqlite3.connect(tree.path)) as conn:
@@ -200,6 +202,14 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
                 (sid,key)).fetchone()
             # Refresh queries in autocommit after builder writes.
             if published and published[0]==1:
+                try:
+                    recorded = tree.store.read_matching(sid,path)
+                    audit = audit_file(conn,sid,key,path,len(physical_lines(_decode(recorded))))
+                except (ValueError,OSError,KeyError,sqlite3.Error) as exc:
+                    result.setdefault("invalid_revisions",{})[path] = str(exc)[:240]
+                    if path in requested:
+                        result["files"][path]={"semantic_complete":False,"reason":str(exc)[:240]}
+                    continue
                 conn.row_factory=sqlite3.Row
                 row=conn.execute("SELECT * FROM knowledge_tree_nodes WHERE node_id=? AND trust_tier='T3'",(node_id,)).fetchone()
                 conn.row_factory=None
@@ -210,7 +220,7 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
                     preferred[path]=dict(row)
                     result["files"][path]={"semantic_complete":True,"revision":revision,
                         "source_lines_total":row["end_line"],"source_lines_semantic":row["end_line"],
-                        "llm_calls":0,"semantic_cache_hits":0,"reused_tree":True}
+                        "llm_calls":0,"semantic_cache_hits":0,"reused_tree":True,"tree_audit":audit}
                     result["complete_files"]+=1
                     continue
             if path not in requested:
@@ -221,10 +231,8 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
                 continue
             before=getattr(llm,"calls_used",0)
             try:
-                recorded=tree.store.read_raw(sid,path)
-                if recorded!=tree.store.repo._safe(path).read_bytes():
-                    raise ValueError("Snapshot/current source mismatch")
-                if not _decode(recorded).splitlines():
+                recorded=tree.store.read_matching(sid,path)
+                if not physical_lines(_decode(recorded)):
                     result["files"][path]={"semantic_complete":False,"reason":"empty-source"}
                     continue
                 built=build_snapshot_tree(tree.store.repo,sid,version_db=tree.path,
@@ -235,8 +243,13 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
                 result["cache_hits"]+=built.get("semantic_cache_hits",0)
                 result["files"][path]={k:built.get(k) for k in (
                     "semantic_complete","revision","source_lines_total","source_lines_semantic",
-                    "semantic_segments","semantic_incomplete_units","llm_calls","semantic_cache_hits")}
+                    "semantic_segments","semantic_incomplete_units","llm_calls","semantic_cache_hits",
+                    "semantic_group_nodes","semantic_reduction_nodes","semantic_fragments",
+                    "semantic_overflow_splits")}
                 if built["semantic_complete"]:
+                    current=tree.store.read_matching(sid,path)
+                    result["files"][path]["tree_audit"]=audit_file(
+                        conn,sid,key,path,len(physical_lines(_decode(current))))
                     conn.row_factory=sqlite3.Row
                     row=conn.execute("SELECT * FROM knowledge_tree_nodes WHERE node_id=? AND trust_tier='T3'",(node_id,)).fetchone()
                     conn.row_factory=None
@@ -244,11 +257,11 @@ def enrich_candidate_knowledge(tree, sid, paths, llm, max_calls):
                         preferred[path]=dict(row)
                         aggregate_roots[path]=dict(row)
                         result["complete_files"]+=1
-            except (ValueError,TypeError,RuntimeError,OSError,sqlite3.Error) as exc:
+            except (ValueError,TypeError,RuntimeError,OSError,KeyError,sqlite3.Error) as exc:
                 # This is knowledge enrichment, not the source-evidence
                 # investigation itself. Report incomplete construction separately.
                 actual=max(0,getattr(llm,"calls_used",before)-before)
-                result["llm_calls"]+=actual
+                result["llm_calls"]+=max(0,actual-result["files"].get(path,{}).get("llm_calls",0))
                 result["files"][path]={"semantic_complete":False,"revision":revision,"reason":str(exc)[:240]}
     from knowledge_aggregation import compose_knowledge
     before=getattr(llm,"calls_used",0)
@@ -406,11 +419,8 @@ def knowledge_navigation(repo: Repo, question: str, *,
         if root is None:
             continue
         try:
-            recorded=tree.store.read_raw(sid,path)
-            live=repo._safe(path).read_bytes()
-            if hashlib.sha256(recorded).digest()!=hashlib.sha256(live).digest():
-                raise ValueError("Snapshot/current source mismatch")
-            lines=_decode(recorded).splitlines()
+            recorded=tree.store.read_matching(sid,path)
+            lines=physical_lines(_decode(recorded))
             # Planner search terms are supplemental navigation hints scoped to
             # the file they discovered; do not replace the original question.
             hint=candidate_queries.get(path)
@@ -441,7 +451,7 @@ def knowledge_navigation(repo: Repo, question: str, *,
             for old in history_nodes.get(path,[]):
                 if len(history_windows)>=per_file:
                     break
-                a_lines=_decode(tree.store.read_raw(old["snapshot_id"],path)).splitlines()
+                a_lines=physical_lines(_decode(tree.store.read_raw(old["snapshot_id"],path)))
                 lo,hi=old.get("start_line"),old.get("end_line")
                 if type(lo) is not int or type(hi) is not int:
                     continue

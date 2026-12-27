@@ -22,6 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from language_registry import physical_lines
 DEFAULT_MODEL = 'qwen3-embedding:0.6b'
 DEFAULT_HOST = 'http://127.0.0.1:11434'
 TASK = ('Given a question about a source-code repository, retrieve source-code '
@@ -306,7 +307,7 @@ def index_project(repo, intelligence_db, destination, embedder, *, chunk_lines=4
                 if old == (digest, 1):
                     stats['files_reused'] += 1
                     continue
-                segments = list(_chunk_lines(source.splitlines(), chunk_lines, overlap))
+                segments = list(_chunk_lines(physical_lines(source), chunk_lines, overlap))
                 with conn:
                     conn.execute('DELETE FROM chunks WHERE path=?', (path,))
                     conn.execute('INSERT OR REPLACE INTO indexed_files VALUES (?,?,?,?,?)',

@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 
+from language_registry import physical_lines
 from codebase import Repo
 from source_versions import SourceVersionStore, _decode
 from versioned_intelligence import _fingerprint
@@ -63,7 +64,7 @@ def archive_relations(repo: Repo, intelligence_db: str | Path,
         if expected_files != from_snapshot:
             raise ValueError('Source file membership changed after T1 archive')
         line_counts = {
-            path: len(_decode(store.read_raw(snapshot_id,path)).splitlines())
+            path: len(physical_lines(_decode(store.read_raw(snapshot_id,path))))
             for path in expected_files
         }
         relations = current.execute("""SELECT src,dst,kind,path,line,confidence,evidence

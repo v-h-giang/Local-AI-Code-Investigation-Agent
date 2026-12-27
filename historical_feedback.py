@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from language_registry import physical_lines
 from codebase import Repo
 from repository_knowledge_tree import RepositoryKnowledgeTree
 from source_versions import _decode
@@ -95,7 +96,7 @@ class HistoricalFeedback:
         changed = False
         for path,lo,hi in refs:
             try:
-                lines=_decode(self.store.read_raw(old,path)).splitlines()
+                lines=physical_lines(_decode(self.store.read_raw(old,path)))
                 snippet="\n".join(lines[lo-1:hi])
             except (KeyError,ValueError):
                 changed=True
@@ -105,7 +106,7 @@ class HistoricalFeedback:
             original.append({"path":path,"start_line":lo,"end_line":hi,
                              "sha256":hashlib.sha256(snippet.encode()).hexdigest()})
             try:
-                target=_decode(self.store.read_raw(new,path)).splitlines()
+                target=physical_lines(_decode(self.store.read_raw(new,path)))
             except (KeyError,ValueError):
                 changed=True
                 current.append({"path":path,"status":"file_missing"})
@@ -376,7 +377,7 @@ class HistoricalFeedback:
                 raw_b=self.store.read_raw(target_snapshot,path)
                 if raw_b!=self.store.repo._safe(path).read_bytes():
                     continue
-                a=_decode(raw_a).splitlines();b=_decode(raw_b).splitlines()
+                a=physical_lines(_decode(raw_a));b=physical_lines(_decode(raw_b))
                 if hi>len(a) or hi-lo+1>48:
                     continue
                 # Map the old evidence range into the new file without assuming

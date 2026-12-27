@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from language_registry import physical_lines
 from codebase import Repo
 from source_versions import SourceVersionStore, _decode
 
@@ -114,7 +115,7 @@ def archive_embeddings(repo: Repo, semantic_db: str | Path,
             positions = by_path.pop(filename, [])
             if complete != 1 or expected < 0 or received != expected or len(positions) != received:
                 raise ValueError('Incomplete or inconsistent semantic index: '+filename)
-            count = len(_decode(raw).splitlines())
+            count = len(physical_lines(_decode(raw)))
             for _, lo, hi, vector, preview in positions:
                 if (type(lo) is not int or type(hi) is not int
                         or not 1 <= lo <= hi <= count):

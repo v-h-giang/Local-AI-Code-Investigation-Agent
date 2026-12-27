@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from language_registry import physical_lines
 from codebase import Repo
 from source_versions import SourceVersionStore, _decode, _sha
 
@@ -61,7 +62,7 @@ def archive_intelligence(repo: Repo, intelligence_db: str | Path, *,
             # that the checkout has not changed during the archive step.
             if signature != f'{len(raw)}:{mtime}' or _sha(repo._safe(path).read_bytes()) != digest:
                 raise ValueError('Source/index mismatch for ' + path)
-            verified[path] = len(_decode(raw).splitlines())
+            verified[path] = len(physical_lines(_decode(raw)))
 
         symbols = index.execute('''SELECT id,path,line,end_line,name,kind
             FROM symbols ORDER BY path,id''').fetchall()

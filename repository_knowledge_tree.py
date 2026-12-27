@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 import re
+from language_registry import physical_lines
 from typing import Any
 
 from codebase import Repo
@@ -79,7 +80,7 @@ class RepositoryKnowledgeTree:
                     [(rowid,node_id,str(snapshot),path+' '+kind+' '+summary)
                       for rowid,node_id,snapshot,path,kind,summary in missing])
 
-    def _check_range(self, con, snapshot_id: int, ev: dict[str, Any]) -> tuple:
+    def _check_range(self, con, snapshot_id: int, ev: dict[str, Any], lengths=None) -> tuple:
         path = ev.get('path')
         start = ev.get('start_line')
         end = ev.get('end_line')
@@ -89,8 +90,13 @@ class RepositoryKnowledgeTree:
                 start < 1 or end < start or
                 not isinstance(entry, str)):
             raise ValueError('Invalid evidence coordinates')
-        raw = self.store.read_raw(snapshot_id, path)
-        if end > len(_decode(raw).splitlines()):
+        if lengths is None:
+            lengths = {}
+        key = (snapshot_id, path)
+        if key not in lengths:
+            raw = self.store.read_raw(snapshot_id, path)
+            lengths[key] = len(physical_lines(_decode(raw)))
+        if end > lengths[key]:
             raise ValueError('Evidence range outside source version')
         if entry:
             row = con.execute('''SELECT start_line,end_line FROM source_index_entries
@@ -100,7 +106,33 @@ class RepositoryKnowledgeTree:
                 raise ValueError('Evidence does not belong to indexed source symbol')
         return path, start, end, entry
 
-    def add_node(self, *, node_id: str, snapshot_id: int, node_kind: str,
+    def add_node(self, **spec) -> None:
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("PRAGMA foreign_keys=ON")
+            self._insert_node(con, {}, **spec)
+
+    def publish_revision(self, snapshot_id, key, signature, specs, summary_chars):
+        """One transaction covers nodes, evidence, FTS and the completion marker."""
+        with closing(sqlite3.connect(self.path)) as con, con:
+            con.execute("PRAGMA foreign_keys=ON")
+            con.execute("BEGIN IMMEDIATE")
+            # Concurrent builds can finish inference before either starts writing.
+            row = con.execute("""SELECT signature,expected_nodes,complete
+                FROM knowledge_tree_revisions WHERE snapshot_id=? AND revision_key=?""",
+                (snapshot_id,key)).fetchone()
+            if row:
+                if row != (signature,len(specs),1):
+                    raise ValueError("Immutable tree revision conflict")
+                return False
+            lengths = {}
+            for spec in specs:
+                self._insert_node(con, lengths, **spec, max_summary_chars=summary_chars)
+            con.execute("""INSERT INTO knowledge_tree_revisions
+                (snapshot_id,revision_key,signature,expected_nodes,complete)
+                VALUES (?,?,?,?,1)""", (snapshot_id,key,signature,len(specs)))
+            return True
+
+    def _insert_node(self, con, lengths, *, node_id: str, snapshot_id: int, node_kind: str,
                  trust_tier: str, summary: str, parent_id: str | None = None,
                  path: str | None = None, start_line: int | None = None,
                  end_line: int | None = None, evidence: list[dict] | None = None,
@@ -118,62 +150,59 @@ class RepositoryKnowledgeTree:
             raise ValueError('Semantic verification of AI summaries is not implemented')
         if status == 'source_bound' and not evidence:
             raise ValueError('Source-bound summary requires source evidence')
-        with closing(sqlite3.connect(self.path)) as con:
-            con.execute('PRAGMA foreign_keys=ON')
-            if con.execute('SELECT 1 FROM knowledge_tree_nodes WHERE node_id=?',
-                           (node_id,)).fetchone():
-                raise ValueError('Knowledge nodes are immutable; node_id already exists')
-            if not con.execute('SELECT 1 FROM source_snapshots WHERE id=?',
-                               (snapshot_id,)).fetchone():
-                raise ValueError('Unknown source version')
-            if parent_id is not None:
-                parent = con.execute('SELECT snapshot_id,path,start_line,end_line '
-                                     'FROM knowledge_tree_nodes WHERE node_id=?',
-                                     (parent_id,)).fetchone()
-                if parent is None or parent[0] != snapshot_id:
-                    raise ValueError('Parent must exist in the same source version')
-                if path is not None and parent[1] == path and parent[2] is not None:
-                    if start_line is None or end_line is None or not parent[2] <= start_line <= end_line <= parent[3]:
-                        raise ValueError('Child is outside parent source range')
-            if path is not None:
-                self._check_range(con, snapshot_id, {'path': path, 'start_line': start_line,
-                                                     'end_line': end_line})
-            elif start_line is not None or end_line is not None:
-                raise ValueError('Module/project nodes cannot have unscoped line ranges')
-            checked = [self._check_range(con, snapshot_id, ev) for ev in evidence]
-            if path is not None and any(ev[0] != path or ev[1] < start_line or ev[2] > end_line for ev in checked):
-                raise ValueError('Node evidence exceeds the node source range')
-            links=list(dict.fromkeys(linked_child_ids or ()))
-            if links:
-                if node_kind not in ('module','project') or trust_tier!='T3' or status!='source_bound' or path is not None:
-                    raise ValueError('Linked children require a source-bound semantic aggregate')
-                child_kind='file' if node_kind=='module' else 'module'
-                linked_refs=set()
-                for child in links:
-                    row=con.execute("SELECT snapshot_id,node_kind,trust_tier,status FROM knowledge_tree_nodes WHERE node_id=?",(child,)).fetchone()
-                    if row!=(snapshot_id,child_kind,'T3','source_bound'):
-                        raise ValueError('Aggregate child must be source-bound T3 in the same snapshot')
-                    linked_refs.update(con.execute("SELECT path,start_line,end_line,index_entry_id FROM knowledge_evidence WHERE node_id=?",(child,)))
-                if not linked_refs or linked_refs!=set(checked):
-                    raise ValueError('Aggregate evidence must equal linked child evidence')
-            with con:
-                con.execute('''INSERT INTO knowledge_tree_nodes
-                    (node_id,snapshot_id,parent_id,node_kind,trust_tier,status,
-                    summary,path,start_line,end_line) VALUES (?,?,?,?,?,?,?,?,?,?)''',
-                    (node_id,snapshot_id,parent_id,node_kind,trust_tier,status,
-                     summary,path,start_line,end_line))
-                con.executemany('''INSERT INTO knowledge_evidence
-                    (node_id,path,start_line,end_line,index_entry_id)
-                    VALUES (?,?,?,?,?)''', [(node_id,*ev) for ev in checked])
-                con.executemany("INSERT INTO knowledge_aggregate_children VALUES (?,?)",
-                                [(node_id,child) for child in links])
-                node_rowid = con.execute(
-                    'SELECT rowid FROM knowledge_tree_nodes WHERE node_id=?',
-                    (node_id,)).fetchone()[0]
-                con.execute("""INSERT INTO knowledge_tree_search
-                    (rowid,node_id,snapshot_id,content) VALUES (?,?,?,?)""",
-                    (node_rowid,node_id,str(snapshot_id),
-                     (path or '')+' '+node_kind+' '+summary))
+        if con.execute('SELECT 1 FROM knowledge_tree_nodes WHERE node_id=?',
+                       (node_id,)).fetchone():
+            raise ValueError('Knowledge nodes are immutable; node_id already exists')
+        if not con.execute('SELECT 1 FROM source_snapshots WHERE id=?',
+                           (snapshot_id,)).fetchone():
+            raise ValueError('Unknown source version')
+        if parent_id is not None:
+            parent = con.execute('SELECT snapshot_id,path,start_line,end_line '
+                                 'FROM knowledge_tree_nodes WHERE node_id=?',
+                                 (parent_id,)).fetchone()
+            if parent is None or parent[0] != snapshot_id:
+                raise ValueError('Parent must exist in the same source version')
+            if path is not None and parent[1] == path and parent[2] is not None:
+                if start_line is None or end_line is None or not parent[2] <= start_line <= end_line <= parent[3]:
+                    raise ValueError('Child is outside parent source range')
+        if path is not None:
+            self._check_range(con, snapshot_id, {'path': path, 'start_line': start_line,
+                                                 'end_line': end_line}, lengths)
+        elif start_line is not None or end_line is not None:
+            raise ValueError('Module/project nodes cannot have unscoped line ranges')
+        checked = [self._check_range(con, snapshot_id, ev, lengths) for ev in evidence]
+        if path is not None and any(ev[0] != path or ev[1] < start_line or ev[2] > end_line for ev in checked):
+            raise ValueError('Node evidence exceeds the node source range')
+        links=list(dict.fromkeys(linked_child_ids or ()))
+        if links:
+            if node_kind not in ('module','project') or trust_tier!='T3' or status!='source_bound' or path is not None:
+                raise ValueError('Linked children require a source-bound semantic aggregate')
+            child_kind='file' if node_kind=='module' else 'module'
+            linked_refs=set()
+            for child in links:
+                row=con.execute("SELECT snapshot_id,node_kind,trust_tier,status FROM knowledge_tree_nodes WHERE node_id=?",(child,)).fetchone()
+                if row!=(snapshot_id,child_kind,'T3','source_bound'):
+                    raise ValueError('Aggregate child must be source-bound T3 in the same snapshot')
+                linked_refs.update(con.execute("SELECT path,start_line,end_line,index_entry_id FROM knowledge_evidence WHERE node_id=?",(child,)))
+            if not linked_refs or linked_refs!=set(checked):
+                raise ValueError('Aggregate evidence must equal linked child evidence')
+        con.execute('''INSERT INTO knowledge_tree_nodes
+            (node_id,snapshot_id,parent_id,node_kind,trust_tier,status,
+            summary,path,start_line,end_line) VALUES (?,?,?,?,?,?,?,?,?,?)''',
+            (node_id,snapshot_id,parent_id,node_kind,trust_tier,status,
+             summary,path,start_line,end_line))
+        con.executemany('''INSERT INTO knowledge_evidence
+            (node_id,path,start_line,end_line,index_entry_id)
+            VALUES (?,?,?,?,?)''', [(node_id,*ev) for ev in checked])
+        con.executemany("INSERT INTO knowledge_aggregate_children VALUES (?,?)",
+                        [(node_id,child) for child in links])
+        node_rowid = con.execute(
+            'SELECT rowid FROM knowledge_tree_nodes WHERE node_id=?',
+            (node_id,)).fetchone()[0]
+        con.execute("""INSERT INTO knowledge_tree_search
+            (rowid,node_id,snapshot_id,content) VALUES (?,?,?,?)""",
+            (node_rowid,node_id,str(snapshot_id),
+             (path or '')+' '+node_kind+' '+summary))
 
     def add_claim(self, *, claim_id: str, node_id: str, claim_text: str,
                   verification_status: str = 'pending',

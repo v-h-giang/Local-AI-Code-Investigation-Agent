@@ -1,5 +1,79 @@
 # Repository Knowledge Pipeline — current runtime and historical tests
 
+## Mục lục
+
+- [T06 và T07](#t06-và-t07)
+- [Luồng chạy hiện tại](#luồng-chạy-hiện-tại-2026-12-16)
+
+- [1. Kiến trúc](#1-kiến-trúc)
+- [2. Kiểm thử Debian](#2-kiểm-thử-debian)
+- [3. Những cờ opt-in](#3-những-cờ-opt-in)
+- [4. Giới hạn](#4-giới-hạn)
+- [5. Benchmark Ollama thật trên Debian](#5-benchmark-ollama-thật-trên-debian)
+
+## T06 và T07
+
+### Học tiếp một file trên Debian
+
+Đứng tại thư mục gốc của app. Lệnh sau dùng Ollama trên máy, model mặc định
+`nemotron-3.5-bolt:e4b`, context 2048 và tối đa 16 lượt tạo tri thức.
+
+```bash
+python3 knowledge_cli.py --project benchmark/repositories/agent-framework learn \
+  --path python/samples/04-hosting/durabletask/05_multi_agent_orchestration_concurrency/worker.py
+```
+
+- Chạy lại cùng lệnh khi vòng trước hết ngân sách. Agent giữ các đầu vào đã xử lý
+  thành công, kiểm tra lại nguồn và học tiếp. Có thể thêm `--rounds 2` để chủ động
+  chạy tối đa hai vòng xây dựng liên tiếp. Mặc định 1 vòng, tối đa 5 vòng riêng,
+  mỗi vòng từ 1 đến 16 lượt. Ngân sách của một câu hỏi vẫn như cũ.
+- Dùng nhiều `--path` để học và kiểm tra cây tích hợp. Khi chỉ chọn một file,
+  `complete` chỉ xét cây của file đó. Aggregate có thể chứa cả những file đã
+  học trong cùng snapshot. Xem `scope.paths` và `snapshot_files`.
+- Mã thoát 0 cần `complete=true` và `warm_reuse=true`. Sau khi dựng cây,
+  lệnh tự kiểm tra lại với ngân sách 0. `llm_calls` là số lượt đã dùng trong
+  các vòng dựng cây. Để kiểm tra độc lập, chạy lại cùng lệnh trên snapshot
+  không đổi và kiểm tra `llm_calls=0`.
+- Mã thoát 2 cho biết chưa hoàn thành. Đọc `rounds[].files`,
+  `semantic_incomplete_units`, `invalid_revisions` và `aggregation` trước khi
+  thử lại. Nếu thiếu model, kiểm tra `ollama list` và dịch vụ Ollama cục bộ.
+- Dùng `--history-db FILE` trước `learn` hoặc đặt `LOCAL_CODE_AGENT_VERSION_DB`
+  để dùng đúng DB của lần điều tra. Mặc định DB riêng theo đường dẫn dự án.
+  `--snapshot-id N` chỉ dùng với file còn khớp từng byte với bản N.
+- Với file lớn hơn 1 MB, thêm `--include-large` khi tạo snapshot. Chế độ này
+  duyệt cả dự án với giới hạn 32 MB mỗi file và 256 MB tổng cộng. Trình đọc
+  thông thường của các công cụ khác vẫn giữ giới hạn mặc định.
+
+### Cấu trúc, lịch sử và giới hạn
+
+T06 giữ dòng vật lý kể cả dòng trống và dòng trùng. Python dùng AST trên bản
+nguồn đã lưu, gồm decorator. Fortran ưu tiên các cặp khai báo và END tường
+minh. Các ngôn ngữ khác dùng phạm vi đã có trong chỉ mục. Khi gặp khai báo
+không chắc chắn, agent dùng các đoạn theo dòng. Chỉ mục Code Intelligence
+49.5 giữ phạm vi do parser cung cấp khi bổ sung thông tin Java và C#. Lần
+cập nhật đầu có thể dựng lại chỉ mục này. Dữ liệu T1 lịch sử được giữ nguyên.
+
+Nếu một dòng vượt context, T3 xử lý các phần liên tiếp theo cột Unicode
+(đếm code point từ 1, tính cả hai đầu). Chỉ ghi nhận dòng khi đã xử lý và
+tổng hợp đủ phần. Cây dùng phạm vi dòng đầy đủ. Từng mảnh là đầu vào tạm
+và không cấp quyền trích dẫn. Ước tính token vẫn có sai số. Agent chia nhỏ
+tiếp khi Ollama báo tràn context và không lưu đầu ra bị cắt do giới hạn token.
+
+T07 tổng hợp lần lượt từ đoạn, nhóm hoặc hàm, file, thư mục và dự án.
+Mỗi nút cha nhận các nút con trực tiếp theo thứ tự dòng. Nếu nhiều nút con
+vượt context, cây lưu thêm các nhóm trung gian có bằng chứng. Trạng thái
+hoàn thành, các nút, liên kết, bằng chứng và mục tìm kiếm được ghi trong
+cùng giao dịch cho mỗi cây. Phiên bản cây `whole-file-t3-v4` và aggregate
+`integrated-knowledge-v3` tách khỏi cây cũ. Các đầu vào v3 trùng hoàn toàn
+vẫn dùng lại được. `tree_audit` kiểm tra độ phủ dòng, bằng chứng và quan hệ
+cha con. Độ chính xác nội dung tóm tắt cần được đánh giá riêng trên source.
+
+Kiểm thử offline riêng cho T06 và T07
+
+```bash
+python3 -m unittest tests.test_whole_file_completion -v
+```
+
 ## Luồng chạy hiện tại (2026-12-16)
 
 Các mục 1–5 bên dưới giữ hướng dẫn và kết quả thử nghiệm lịch sử; các mặc định
@@ -74,16 +148,6 @@ khả năng giữ đầy đủ semantic facts, giảm tổng raw analysis và fu
 quality gate cần kết quả Nemotron thật. Source embedding archive cũ vẫn
 hỗ trợ chế độ opt-in; chưa mở embedding riêng cho T3. Directory module
 là ranh giới kỹ thuật, không mặc nhiên đúng ranh giới nghiệp vụ.
-
-## Mục lục
-
-- [Luồng chạy hiện tại](#luồng-chạy-hiện-tại-2026-12-16)
-
-- [1. Kiến trúc](#1-kiến-trúc)
-- [2. Kiểm thử Debian](#2-kiểm-thử-debian)
-- [3. Những cờ opt-in](#3-những-cờ-opt-in)
-- [4. Giới hạn](#4-giới-hạn)
-- [5. Benchmark Ollama thật trên Debian](#5-benchmark-ollama-thật-trên-debian)
 
 ## 1. Kiến trúc
 

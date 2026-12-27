@@ -6,7 +6,7 @@ semantic resolver; for ambiguous syntax, fall back to read_source evidence.
 from __future__ import annotations
 import re
 from pathlib import Path
-from language_registry import language_for
+from language_registry import physical_lines, language_for
 
 PATTERNS = {
     "fortran": (
@@ -64,7 +64,7 @@ def lexical_symbols(path: str, source: str):
         language="typescript"
     patterns=PATTERNS.get(language,())
     found=[]
-    for line_no,line in enumerate(source.splitlines(),1):
+    for line_no,line in enumerate(physical_lines(source),1):
         stripped=line.lstrip()
         if stripped.startswith(("//","/*","*","#","!","--")):
             continue

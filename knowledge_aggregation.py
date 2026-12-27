@@ -14,7 +14,7 @@ import sqlite3
 from knowledge_semantics import SemanticCalls, summarize_unit
 from local_workflow import digest
 
-AGGREGATE_SCHEMA = "integrated-knowledge-v2"
+AGGREGATE_SCHEMA = "integrated-knowledge-v3"
 
 
 def compose_knowledge(tree, snapshot_id, files, llm, budget, identity, max_calls):
@@ -58,6 +58,15 @@ def compose_knowledge(tree, snapshot_id, files, llm, budget, identity, max_calls
             existing=con.execute("SELECT * FROM knowledge_tree_nodes WHERE node_id=?",
                                  (node_id,)).fetchone()
         if existing:
+            links = {child["node_id"] for child in tree.children(node_id)}
+            expected = {(path,1,files[path]["end_line"],"") for path in paths}
+            actual = {(r["path"],r["start_line"],r["end_line"],r["index_entry_id"])
+                      for r in tree.source_refs(node_id)}
+            if (existing["snapshot_id"] != snapshot_id or existing["node_kind"] != kind
+                    or existing["trust_tier"] != "T3" or existing["status"] != "source_bound"
+                    or not existing["summary"].strip()
+                    or links != set(child_ids) or actual != expected):
+                return {"scope":scope,"complete":False,"reason":"invalid-aggregate-evidence"}
             return {**dict(existing),"name":name,"scope":scope,"reused":True}
         try:
             calls.scope=input_key

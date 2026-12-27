@@ -82,3 +82,13 @@ def language_for(path: str | Path) -> str:
 
 def grammar_for(path: str | Path) -> str | None:
     return TREE_SITTER_GRAMMARS.get(Path(path).suffix.lower())
+
+
+def physical_lines(text: str) -> list[str]:
+    """Use source file line endings only. Keep form feeds and Unicode text intact."""
+    if not text:
+        return []
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return lines

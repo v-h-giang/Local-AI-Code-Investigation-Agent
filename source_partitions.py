@@ -6,7 +6,11 @@ windows covering every physical line exactly once, including empty lines.
 """
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from dataclasses import dataclass
+import re
+
+from language_registry import physical_lines, language_for
 
 from source_versions import SourceVersionStore, _decode
 
@@ -35,26 +39,34 @@ def partition_source_text(path: str, snapshot_id: int, text: str, *,
         raise ValueError("max_lines must be 8..4096")
     if not isinstance(text,str):
         raise TypeError("Source text must be str")
-    lines = text.splitlines()
+    lines = physical_lines(text)
     if not lines:
         return []
     n = len(lines)
     boundaries = {1,n+1}
-    entries = []
+    changes = defaultdict(Counter)
+    active = Counter()
     for entry in index_entries or []:
         lo,hi=entry.get("start_line"),entry.get("end_line")
         if type(lo) is not int or type(hi) is not int or not 1 <= lo <= hi <= n:
             raise ValueError("Invalid source symbol line range")
         boundaries.update((lo,hi+1))
-        entries.append((lo,hi,str(entry.get("name") or "")))
+        name = str(entry.get("name") or "")
+        if name:
+            changes[lo][name] += 1
+            changes[hi+1][name] -= 1
     stops = sorted(boundaries)
     ranges = []
     for i in range(len(stops)-1):
         a,b=stops[i],stops[i+1]-1
+        # Sweep boundaries once, even for thousands of repeated declarations.
+        for name, delta in changes[a].items():
+            active[name] += delta
+            if not active[name]:
+                del active[name]
+        names = tuple(sorted(active))
         while a<=b:
             end=min(b,a+max_lines-1)
-            names=tuple(sorted({name for lo,hi,name in entries
-                                if name and lo<=end and hi>=a}))
             ranges.append(SourcePartition(
                 path,snapshot_id,a,end,"\n".join(lines[a-1:end]),names))
             a=end+1
@@ -78,13 +90,85 @@ def partition_snapshot(store: SourceVersionStore, snapshot_id: int, path: str,
                                  index_entries=entries,max_lines=max_lines)
 
 
+# Recognize paired, explicit Fortran scopes even without an optional grammar.
+# An unmatched END, continuation or multi-statement line is not a range guess.
+_F_START = re.compile(
+    r"^\s*(?:(?:pure|impure|recursive|elemental|non_recursive|module|"
+    r"double\s+precision|(?:real|integer|logical|complex|character|type|class)"
+    r"(?:\s*\([^()]*\)|\*\d+)?)\s+)*"
+    r"(subroutine|function|program)\s+([a-z]\w*)\b", re.I)
+_F_END = re.compile(r"^\s*end\s*(subroutine|function|program)(?:\s+([a-z]\w*))?\s*$", re.I)
+
+
+def _fortran_groups(lines):
+    stack = []
+    for number, line in enumerate(lines, 1):
+        code = line.split("!", 1)[0].strip()
+        if not code:
+            continue
+        if ";" in code or code.casefold() == "end":
+            stack.clear()
+            continue
+        close = _F_END.fullmatch(code)
+        if close:
+            kind, name = close.groups()
+            if (not stack or stack[-1][0] != kind.lower() or
+                    (name and stack[-1][1].casefold() != name.casefold())):
+                stack.clear()
+                continue
+            yield (*stack.pop(), number)
+        else:
+            start = _F_START.match(code)
+            if start:
+                kind, name = start.groups()
+                stack.append((kind.lower(), name, number))
+
+
+def _nested_groups(groups):
+    """One structural parent per span. Conflicting hints stay in the T1 index."""
+    groups.sort(key=lambda g: (g["start_line"], -g["end_line"],
+                               not g["index_entry_id"], g["entry_id"]))
+    stack = []
+    for group in groups:
+        lo, hi = group["start_line"], group["end_line"]
+        while stack and stack[-1][1] < lo:
+            stack.pop()
+        if stack and (hi > stack[-1][1] or (lo, hi) == stack[-1]):
+            continue
+        stack.append((lo, hi))
+        yield group
+
+
+def _bounded_parts(parts, lines, budget):
+    from knowledge_semantics import SYSTEM, semantic_prompt
+
+    for part in parts:
+        start = part.start_line
+        while start <= part.end_line:
+            end = start
+            rows = [f"{start} | {lines[start-1]}"]
+            while end < part.end_line:
+                proposed = end + 1
+                rows.append(f"{proposed} | {lines[proposed-1]}")
+                context = f"{part.path}:{start}-{proposed}"
+                instruction = SYSTEM + "\n" + semantic_prompt(context, budget) + "\n"
+                if budget.fit("\n".join(rows), instruction=instruction).truncated:
+                    break
+                end = proposed
+            # Long lines retain one physical source coordinate. The strict
+            # semantic builder maps bounded column ranges before reducing them.
+            yield SourcePartition(part.path, part.snapshot_id, start, end,
+                                  "\n".join(lines[start-1:end]), part.symbol_hints)
+            start = end + 1
+
+
 def semantic_snapshot_structure(store: SourceVersionStore, snapshot_id: int, path: str,
                                 *, max_lines: int = 96, budget=None):
     """Derive semantic ranges from frozen source, preserving old index records.
 
     Python AST gives full definitions even for snapshots archived by the old
-    declaration-only index. Other languages use validated full symbol ranges
-    where available; declaration-only hints do not split off single lines.
+    declaration-only index. Other languages use paired definitions or full
+    symbol ranges. Declaration-only lexical hints never define a body.
     No guessed function ends, no edits to archived T1 coordinates.
     """
     import ast
@@ -93,58 +177,46 @@ def semantic_snapshot_structure(store: SourceVersionStore, snapshot_id: int, pat
     from pathlib import Path
 
     raw = _decode(store.read_raw(snapshot_id, path))
-    lines = raw.splitlines()
+    lines = physical_lines(raw)
     with closing(sqlite3.connect(store.db_path)) as conn:
         rows = conn.execute("""SELECT entry_id,kind,name,start_line,end_line
             FROM source_index_entries WHERE snapshot_id=? AND path=?
             ORDER BY start_line,end_line,entry_id""", (snapshot_id,path)).fetchall()
-    kinds = {"function","method","subroutine","class","program","interface"}
+    kinds = {"function","method","subroutine","class","program","interface",
+             "constructor","struct","record","enum"}
     groups = [{"entry_id":entry,"index_entry_id":entry,"kind":kind,"name":name,
                "start_line":lo,"end_line":hi}
               for entry,kind,name,lo,hi in rows
               if kind in kinds and 1 <= lo < hi <= len(lines)]
+    indexed = {(kind,name,lo,hi):entry for entry,kind,name,lo,hi in rows}
+
+    def add_group(kind, name, lo, hi):
+        entry = indexed.get((kind,name,lo,hi))
+        groups.append({"entry_id":entry or f"syntax:{kind}:{name}:{lo}:{hi}",
+                       "index_entry_id":entry or "", "kind":kind,"name":name,
+                       "start_line":lo,"end_line":hi})
+
     if Path(path).suffix.lower() in (".py",".pyi"):
         try:
             parsed = ast.parse(raw)
-        except (SyntaxError,ValueError,UnicodeError):
+        except (SyntaxError,ValueError,UnicodeError,RecursionError):
             parsed = None
         if parsed is not None:
-            indexed={(kind,name,lo,hi):entry for entry,kind,name,lo,hi in rows}
             groups=[]
             for node in ast.walk(parsed):
                 if not isinstance(node,(ast.ClassDef,ast.FunctionDef,ast.AsyncFunctionDef)):
                     continue
                 kind="class" if isinstance(node,ast.ClassDef) else "function"
-                lo,hi=node.lineno,node.end_lineno or node.lineno
-                # The AST start is the definition; decorators remain covered
-                # by other lossless segments, not claimed as part of this range.
-                entry=indexed.get((kind,node.name,lo,hi))
-                groups.append({"entry_id":entry or f"ast:{kind}:{node.name}:{lo}:{hi}",
-                               "index_entry_id":entry or "",
-                               "kind":kind,"name":node.name,
-                               "start_line":lo,"end_line":hi})
-    groups.sort(key=lambda g:(g["start_line"],-g["end_line"],g["entry_id"]))
-    # Actual one-line definitions still have real scope, but isolated lexical
-    # declaration rows from older non-Python indexes are just hints.
-    parts=partition_source_text(path,snapshot_id,raw,index_entries=groups,max_lines=max_lines)
+                # A decorator (e.g. @handler) belongs to its definition.
+                # Never attach a narrower, declaration-only T1 evidence ID.
+                lo = min([node.lineno] + [d.lineno for d in node.decorator_list])
+                add_group(kind, node.name, lo, node.end_lineno or node.lineno)
+    elif language_for(path) == "fortran":
+        for definition in _fortran_groups(lines):
+            add_group(*definition)
+    groups = list(_nested_groups(groups))
+    parts = partition_source_text(path, snapshot_id, raw, index_entries=groups,
+                                  max_lines=max_lines)
     if budget is not None:
-        from knowledge_semantics import SYSTEM, semantic_prompt
-        bounded=[]
-        for part in parts:
-            start=part.start_line
-            while start<=part.end_line:
-                end=start
-                while end<part.end_line:
-                    proposed=end+1
-                    numbered="\n".join(f"{i} | {lines[i-1]}" for i in range(start,proposed+1))
-                    instruction=SYSTEM+"\n"+semantic_prompt(path+f":{start}-{proposed}",budget)+"\n"
-                    if budget.fit(numbered,instruction=instruction).truncated:
-                        break
-                    end=proposed
-                # An oversized single line is retained and explicitly rejected
-                # by semantic inference, not silently dropped.
-                bounded.append(SourcePartition(path,snapshot_id,start,end,
-                    "\n".join(lines[start-1:end]),part.symbol_hints))
-                start=end+1
-        parts=bounded
+        parts = list(_bounded_parts(parts, lines, budget))
     return parts,groups

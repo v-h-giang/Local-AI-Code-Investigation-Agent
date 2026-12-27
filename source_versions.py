@@ -11,11 +11,12 @@ import hashlib
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 import zlib
 
-from codebase import MAX_FILES, Repo, EXCLUDE_DIRS
-from language_registry import is_source_file
+from codebase import MAX_FILES, MAX_BYTES, Repo, EXCLUDE_DIRS
+from language_registry import physical_lines, is_source_file
 
 
 def _sha(data: bytes) -> str:
@@ -129,8 +130,11 @@ class SourceVersionStore:
                     or not 1_000_000 <= max_file_bytes <= 64_000_000
                     or max_total_bytes < max_file_bytes):
                 raise ValueError("Invalid large-file byte limits")
+            def fail_scan(exc):
+                raise exc
+
             inventory = []
-            for base, dirs, names in os.walk(self.repo.root,followlinks=False):
+            for base, dirs, names in os.walk(self.repo.root,followlinks=False,onerror=fail_scan):
                 dirs[:]=sorted(d for d in dirs
                                if d not in EXCLUDE_DIRS
                                and not (Path(base)/d).is_symlink())
@@ -145,19 +149,28 @@ class SourceVersionStore:
                         raise ValueError("Large source snapshot exceeds MAX_FILES")
         else:
             inventory=[(sf.path,self.repo._safe(sf.path))
-                       for sf in self.repo.files(limit=MAX_FILES)]
+                       for sf in self.repo.files(limit=MAX_FILES + 1, strict=True)]
         for path, full in inventory:
-            size=full.stat().st_size
+            initial = full.stat()
+            if not stat.S_ISREG(initial.st_mode):
+                raise ValueError("Not a regular source file: "+path)
+            size=initial.st_size
             if include_large and size>max_file_bytes:
                 raise ValueError("Large source file exceeds configured limit: "+path)
             total_bytes+=size
             if include_large and total_bytes>max_total_bytes:
                 raise ValueError("Large source inventory exceeds total byte limit")
-            raw=full.read_bytes()
-            if include_large and len(raw)>max_file_bytes:
-                raise ValueError("Large source file grew during capture: "+path)
-            _decode(raw)
-            files.append((path,_sha(raw),raw,full.stat().st_mtime_ns))
+            with full.open("rb") as handle:
+                raw = handle.read(size + 1)
+            final = full.stat()
+            if (len(raw) != size or (initial.st_mtime_ns, initial.st_ino, size) !=
+                    (final.st_mtime_ns, final.st_ino, final.st_size)):
+                raise ValueError("Source changed during capture: "+path)
+            try:
+                _decode(raw)
+            except ValueError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
+            files.append((path,_sha(raw),raw,final.st_mtime_ns))
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute('PRAGMA foreign_keys=ON')
             previous = conn.execute('SELECT id FROM source_snapshots ORDER BY id DESC LIMIT 1').fetchone()
@@ -217,10 +230,21 @@ class SourceVersionStore:
             raise ValueError('Historical source checksum mismatch')
         return raw
 
+    def read_matching(self, snapshot_id: int, path: str) -> bytes:
+        """Allow a large source only if that exact file was already captured."""
+        raw = self.read_raw(snapshot_id, path)
+        full = self.repo._safe(path, max_bytes=max(MAX_BYTES, len(raw)))
+        if not stat.S_ISREG(full.stat().st_mode) or (self.repo.root / path).is_symlink():
+            raise ValueError("Not a regular source file: "+path)
+        with full.open("rb") as handle:
+            if handle.read(len(raw) + 1) != raw:
+                raise ValueError("Snapshot/current source mismatch: "+path)
+        return raw
+
     def read_lines(self, snapshot_id: int, path: str, start: int, end: int) -> str:
         if not isinstance(start, int) or not isinstance(end, int) or start < 1 or end < start:
             raise ValueError('Invalid source line range')
-        lines = _decode(self.read_raw(snapshot_id, path)).splitlines()
+        lines = physical_lines(_decode(self.read_raw(snapshot_id, path)))
         return '\n'.join(f'{i} | {lines[i-1]}' for i in range(start, min(end, len(lines)) + 1))
 
     def diff(self, older: int, newer: int) -> dict:
@@ -240,7 +264,7 @@ class SourceVersionStore:
         is rejected. This low-level API cannot overwrite the historical T1
         index even when called outside the archive_intelligence() workflow.
         """
-        source_lines = _decode(self.read_raw(snapshot_id, path)).splitlines()
+        source_lines = physical_lines(_decode(self.read_raw(snapshot_id, path)))
         prepared = []
         ids = set()
         for entry in entries:

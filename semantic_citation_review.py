@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 
+from language_registry import physical_lines
 from codebase import Repo
 from model_context_budget import ModelContextBudget
 from source_versions import SourceVersionStore, _decode
@@ -81,7 +82,7 @@ def _source_for_claim(repo, store, snapshot_id, ref, *, max_span=20):
     if not checked["all_version_bound"]:
         return None,checked["rejected_source_refs"][0]["reason"]
     raw=store.read_raw(snapshot_id,path)
-    lines=_decode(raw).splitlines()
+    lines=physical_lines(_decode(raw))
     return ("\n".join(path+":"+str(i)+" "+lines[i-1] for i in range(lo,hi+1)),
             None)
 

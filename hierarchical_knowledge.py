@@ -1,7 +1,7 @@
 """Bottom-up, source-bound knowledge tree generation (off by default).
 
 Build one immutable tree revision for a recorded source snapshot. Layer order is
-segment -> file -> directory module -> project. Actual source ranges are stored
+segment -> group/function -> file -> directory module -> project. Actual source ranges are stored
 with every source-scoped node. An optional local LLM creates T3 suggestions,
 never verified claims. Without a model, deterministic T1 navigation summaries
 are generated without pretending they are semantic explanations.
@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from language_registry import physical_lines
 from codebase import Repo
 from model_context_budget import ModelContextBudget
 from repository_knowledge_tree import RepositoryKnowledgeTree
@@ -21,6 +22,7 @@ from source_partitions import partition_snapshot, semantic_snapshot_structure
 from source_versions import _decode
 from knowledge_semantics import SemanticCalls, summarize_unit, stage_segment, SCHEMA
 from local_workflow import digest
+from semantic_hierarchy import summarize_file
 
 
 def _safe_id(text: str) -> str:
@@ -144,11 +146,17 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
             FROM knowledge_tree_revisions WHERE snapshot_id=? AND revision_key=?""",
             (snapshot_id,revision_key)).fetchone()
         existing_nodes=existing_db.execute(
-            "SELECT count(*) FROM knowledge_tree_nodes WHERE node_id LIKE ?",
-            (prefix+"%",)).fetchone()[0]
+            "SELECT count(*) FROM knowledge_tree_nodes WHERE node_id GLOB ?",
+            (prefix+"*",)).fetchone()[0]
+    # Extra context-driven groups are known only after the model has returned
+    # its child summaries. They are counted in the immutable published manifest.
+    if manifest and require_complete and manifest[1] >= expected:
+        expected = manifest[1]
+        if expected > max_nodes:
+            raise ValueError("Tree exceeds max_nodes; nothing was written")
     if manifest and (manifest[0]!=signature or manifest[1]!=expected):
         raise ValueError("Same revision cannot change scope, model or configuration")
-    if existing_nodes:
+    if manifest or existing_nodes:
         if (existing_nodes!=expected or not manifest or manifest[2]!=1):
             raise ValueError("A partial or uncommitted tree revision exists; use a new revision")
         return {"snapshot_id":snapshot_id,"revision":revision,
@@ -181,7 +189,8 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         semantic.scope=digest({"unit":context,"source_scope":scope})
         try:
             rendered=summarize_unit(semantic,context_budget,items,context=context,
-                                    limit=summary_chars,source_lines=stage=="segment")
+                                    limit=summary_chars,source_lines=stage=="segment",
+                                    allow_fragments=require_complete)
             counter["llm_summaries"]+=1
             return rendered,"T3"
         except (ValueError,TypeError,RuntimeError) as exc:
@@ -197,7 +206,7 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         for part in parts:
             title=f"{path}:{part.start_line}-{part.end_line}"
             declarations=[
-                line.strip()[:120] for line in part.source_text.splitlines()
+                line.strip()[:120] for line in physical_lines(part.source_text)
                 if any(term in line.lower()
                        for term in ("def ","subroutine ","function ","class ",
                                     "module ","program "))
@@ -216,6 +225,12 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                               part.start_line,part.end_line,summary)
             rendered.append((part,summary,tier,evidence))
         segments[path]=rendered
+        if require_complete:
+            if not rendered:
+                incomplete.append({"stage":"file","unit":path,"reason":"empty-source"})
+            group_summaries[path], (summaries[path], file_tiers[path]) = summarize_file(
+                path, grouped[path], rendered, file_hashes[path], context_budget, try_llm)
+            continue
         groups=[]
         for group in grouped[path]:
             lo,hi=group["start_line"],group["end_line"]
@@ -226,13 +241,10 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
             fallback=_excerpt(
                 f"{group['kind']} {group['name']} ({lo}-{hi})\n"+group_input,
                 summary_chars) or group["name"][:summary_chars]
-            if require_complete and len(contained)==1 and contained[0][0].start_line==lo and contained[0][0].end_line==hi and contained[0][2]=="T3":
-                group_summary,group_tier=contained[0][1],"T3"
-            else:
-                group_summary,group_tier=try_llm(
-                    group_items,f"{path} {group['kind']} {group['name']} ({lo}-{hi})",fallback,"group",
-                    children_complete=bool(contained) and all(t=="T3" for _,_,t in contained),
-                    scope=digest([p.numbered_text for p,_,_ in contained]))
+            group_summary,group_tier=try_llm(
+                group_items,f"{path} {group['kind']} {group['name']} ({lo}-{hi})",fallback,"group",
+                children_complete=bool(contained) and all(t=="T3" for _,_,t in contained),
+                scope=digest([p.numbered_text for p,_,_ in contained]))
             groups.append((group,group_summary,group_tier))
         group_summaries[path]=groups
         child_items=[f"{part.start_line}-{part.end_line}: {summary}"
@@ -241,13 +253,10 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         # Every leaf is included exactly once. Group summaries are useful
         # additional navigation nodes, not a replacement for any leaf.
         fallback=_excerpt(child_summaries,summary_chars) or ("File "+path)[:summary_chars]
-        if require_complete and len(rendered)==1 and rendered[0][2]=="T3":
-            summaries[path],file_tiers[path]=rendered[0][1],"T3"
-        else:
-            summaries[path],file_tiers[path]=try_llm(
-                child_items,"file "+path,fallback,"file",
-                children_complete=bool(rendered) and all(t=="T3" for _,_,t,_ in rendered),
-                scope=file_hashes[path])
+        summaries[path],file_tiers[path]=try_llm(
+            child_items,"file "+path,fallback,"file",
+            children_complete=bool(rendered) and all(t=="T3" for _,_,t,_ in rendered),
+            scope=file_hashes[path])
     module_summaries={}
     module_tiers={}
     module_evidence={}
@@ -267,9 +276,9 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                 scope=digest([(p,file_hashes[p]) for p in selected]))
         module_evidence[module]=[
             {"path":path,"start_line":1,"end_line":
-             len(_decode(store.read_raw(snapshot_id,path)).splitlines())}
+             len(physical_lines(_decode(store.read_raw(snapshot_id,path))))}
             for path in selected
-            if _decode(store.read_raw(snapshot_id,path)).splitlines()
+            if physical_lines(_decode(store.read_raw(snapshot_id,path)))
         ]
     project_id=prefix+"project"
     root_fallback=_excerpt("Repository snapshot "+str(snapshot_id)+
@@ -302,12 +311,17 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
     if semantic is not None:
         counter["llm_calls"]=semantic.calls
         counter["semantic_cache_hits"]=semantic.cache_hits
+        counter["semantic_fragments"]=semantic.fragments
+        counter["semantic_overflow_splits"]=semantic.overflow_splits
     total_lines=sum(p.end_line-p.start_line+1 for parts in partitioned.values() for p in parts)
     semantic_parts=[p for rows in segments.values() for p,_,tier,_ in rows if tier=="T3"]
     semantic_lines=sum(p.end_line-p.start_line+1 for p in semantic_parts)
     semantic_complete=bool(semantic is not None and not incomplete and total_lines>0
                            and semantic_lines==total_lines and root_tier=="T3")
     coverage={"source_lines_total":total_lines,"source_lines_semantic":semantic_lines,
+              "semantic_group_nodes":sum(len(rows) for rows in group_summaries.values()),
+              "semantic_reduction_nodes":sum(g["kind"]=="group" for rows in group_summaries.values()
+                                             for g,_,_ in rows),
               "semantic_segments":len(semantic_parts),"semantic_complete":semantic_complete,
               "semantic_incomplete_units":incomplete}
     # A strict runtime revision is published only when every leaf and parent
@@ -340,7 +354,7 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         module=str(Path(path).parent).replace("\\","/")
         file_id=prefix+"file:"+_safe_id(path)
         raw=_decode(store.read_raw(snapshot_id,path))
-        lines=raw.splitlines()
+        lines=physical_lines(raw)
         if not lines:
             continue
         evidence=[{"path":path,"start_line":1,"end_line":len(lines)}]
@@ -350,13 +364,20 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                       "parent_id":module_ids[module],"path":path,
                       "start_line":1,"end_line":len(lines),"evidence":evidence})
         group_parents=[]
+        ancestors=[]
         for group,group_summary,group_tier in sorted(group_summaries[path],
                 key=lambda row:(row[0]["start_line"],-row[0]["end_line"],row[0]["entry_id"])):
             group_id=prefix+"group:"+_safe_id(path+":"+group["entry_id"])
             lo,hi=group["start_line"],group["end_line"]
-            enclosing=sorted((b-a,parent) for parent,a,b in group_parents
-                             if a<=lo<=hi<=b and (a,b)!=(lo,hi))
-            parent_id=enclosing[0][1] if enclosing else file_id
+            if require_complete:
+                while ancestors and ancestors[-1][2] < lo:
+                    ancestors.pop()
+                parent_id = ancestors[-1][0] if ancestors else file_id
+                ancestors.append((group_id,lo,hi))
+            else:
+                enclosing=sorted((b-a,parent) for parent,a,b in group_parents
+                                 if a<=lo<=hi<=b and (a,b)!=(lo,hi))
+                parent_id=enclosing[0][1] if enclosing else file_id
             specs.append({
                 "node_id":group_id,"snapshot_id":snapshot_id,
                 "node_kind":group["kind"],"trust_tier":group_tier,
@@ -367,11 +388,21 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                              "end_line":group["end_line"],
                              "index_entry_id":group.get("index_entry_id",group["entry_id"])}]})
             group_parents.append((group_id,group["start_line"],group["end_line"]))
+        cursor = 0
+        ancestors.clear()
         for part,summary,tier,refs in segments[path]:
-            containing=sorted(
-                ((hi-lo,group_id) for group_id,lo,hi in group_parents
-                 if lo<=part.start_line and part.end_line<=hi))
-            parent_id=containing[0][1] if containing else file_id
+            if require_complete:
+                while cursor < len(group_parents) and group_parents[cursor][1] <= part.start_line:
+                    ancestors.append(group_parents[cursor])
+                    cursor += 1
+                while ancestors and ancestors[-1][2] < part.start_line:
+                    ancestors.pop()
+                parent_id = ancestors[-1][0] if ancestors else file_id
+            else:
+                containing=sorted(
+                    ((hi-lo,group_id) for group_id,lo,hi in group_parents
+                     if lo<=part.start_line and part.end_line<=hi))
+                parent_id=containing[0][1] if containing else file_id
             specs.append({"node_id":prefix+"segment:"+_safe_id(
                             f"{path}:{part.start_line}:{part.end_line}"),
                           "snapshot_id":snapshot_id,"node_kind":"segment",
@@ -379,24 +410,11 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                           "summary":summary,"parent_id":parent_id,"path":path,
                           "start_line":part.start_line,"end_line":part.end_line,
                           "evidence":refs})
+    if len(specs)>max_nodes:
+        raise ValueError("Tree exceeds max_nodes after reduction; no tree was published")
     # All parents are inserted before children; replay reuses identical nodes.
-    with closing(sqlite3.connect(tree.path)) as con:
-        for spec in specs:
-            current=con.execute("""SELECT summary,trust_tier,status FROM knowledge_tree_nodes
-                WHERE node_id=?""",(spec["node_id"],)).fetchone()
-            if current:
-                if current!=(spec["summary"],spec["trust_tier"],spec.get("status","pending")):
-                    raise ValueError("Immutable revision conflicts with existing summary: "+spec["node_id"])
-                counter["nodes_reused"]+=1
-                continue
-            tree.add_node(**spec,max_summary_chars=summary_chars)
-            counter["nodes_created"]+=1
-    with closing(sqlite3.connect(store.db_path)) as revision_db:
-        with revision_db:
-            revision_db.execute("""INSERT INTO knowledge_tree_revisions
-                (snapshot_id,revision_key,signature,expected_nodes,complete)
-                VALUES (?,?,?,?,1)""",
-                (snapshot_id,revision_key,signature,len(specs)))
+    created = tree.publish_revision(snapshot_id, revision_key, signature, specs, summary_chars)
+    counter["nodes_created" if created else "nodes_reused"] = len(specs)
     return {"snapshot_id":snapshot_id,"revision":revision,
             "source_files":len(files),"source_segments":sum(len(x) for x in partitioned.values()),
             "nodes_total":len(specs),

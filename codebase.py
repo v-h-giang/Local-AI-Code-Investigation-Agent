@@ -6,7 +6,7 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from language_registry import SOURCE_EXTENSIONS, is_source_file
+from language_registry import physical_lines, SOURCE_EXTENSIONS, is_source_file
 
 EXTENSIONS = SOURCE_EXTENSIONS  # Legacy public alias; see language_registry.py
 EXCLUDE_DIRS = {'.git', '.svn', '.hg', '.idea', '.vscode', 'node_modules', 'target', 'build', 'dist', 'out', 'bin', '.gradle', '.settings', '__pycache__', '.venv', 'venv', 'coverage', '.next'}
@@ -26,7 +26,7 @@ class Repo:
         # Index is stored outside the scanned repository by default.
         self.db_path = Path(db_path).expanduser().resolve() if db_path else (Path.home() / '.local_code_agent' / 'index' / (self.root.name + '-' + hashlib.sha256(str(self.root).encode("utf-8")).hexdigest()[:12] + '.sqlite'))
 
-    def _safe(self, relpath: str) -> Path:
+    def _safe(self, relpath: str, *, max_bytes: int = MAX_BYTES) -> Path:
         if not isinstance(relpath, str) or not relpath.strip():
             raise ValueError('A relative source path is required')
         # Reject absolute/parent traversal on both Windows and POSIX.
@@ -35,7 +35,7 @@ class Repo:
         p = (self.root / relpath).resolve(strict=False)
         if not p.is_relative_to(self.root) or not p.is_file() or not is_source_file(p):
             raise ValueError('Path is not a permitted source file in the project')
-        if p.stat().st_size > MAX_BYTES:
+        if p.stat().st_size > max_bytes:
             raise ValueError('File is too large')
         return p
 
@@ -50,10 +50,14 @@ class Repo:
                 pass
         return raw.decode('utf-8', errors='replace')
 
-    def files(self, pattern: str = '*', limit: int = 250) -> list[SourceFile]:
+    def files(self, pattern: str = '*', limit: int = 250, *, strict: bool = False) -> list[SourceFile]:
         found = []
         count = 0
-        for base, dirs, filenames in __import__('os').walk(self.root, followlinks=False):
+        def scan_error(exc):
+            if strict:
+                raise exc
+
+        for base, dirs, filenames in __import__('os').walk(self.root, followlinks=False, onerror=scan_error):
             dirs[:] = sorted(d for d in dirs if d not in EXCLUDE_DIRS and not (Path(base) / d).is_symlink())
             for name in sorted(filenames):
                 p = Path(base) / name
@@ -64,9 +68,13 @@ class Repo:
                         continue
                     rel = p.relative_to(self.root).as_posix()
                 except (OSError, ValueError):
+                    if strict:
+                        raise
                     continue
                 count += 1
                 if count > MAX_FILES:
+                    if strict:
+                        raise ValueError("Source snapshot exceeds MAX_FILES")
                     return found
                 if fnmatch.fnmatch(rel.lower(), pattern.lower()) or fnmatch.fnmatch(name.lower(), pattern.lower()):
                     found.append(SourceFile(rel, p))
@@ -80,7 +88,7 @@ class Repo:
 
     def read_file(self, path: str, start_line: int = 1, end_line: int = 120) -> str:
         p = self._safe(path)
-        lines = self._read(p).splitlines()
+        lines = physical_lines(self._read(p))
         start = max(1, int(start_line)); end = min(len(lines), max(start, int(end_line)), start + 199)
         return '\n'.join(f'{i:5d} | {lines[i-1]}' for i in range(start, end + 1)) or '(Empty file)'
 
@@ -94,7 +102,7 @@ class Repo:
         result = []
         for sf in self.files(pattern, limit=MAX_FILES):
             try:
-                for i, line in enumerate(self._read(sf.fullpath).splitlines(), 1):
+                for i, line in enumerate(physical_lines(self._read(sf.fullpath)), 1):
                     if matcher.search(line):
                         result.append(f'{sf.path}:{i}: {line.strip()[:240]}')
                         if len(result) >= min(max(limit, 1), 100):
@@ -110,7 +118,7 @@ class Repo:
 
     def outline_file(self, path: str) -> str:
         p = self._safe(path); ext = p.suffix.lower()
-        lines = self._read(p).splitlines()
+        lines = physical_lines(self._read(p))
         candidates = []
         if ext in ('.java', '.as'):
             patt = re.compile(r'\b(class|interface|enum|record|function|public|protected|private|static|override)\b|\b(?:void|int|String|boolean|Boolean|List|ArrayCollection)\s+\w+\s*\(')
@@ -177,7 +185,7 @@ class Repo:
             chunks = 0
             for sf in files:
                 try:
-                    lines = self._read(sf.fullpath).splitlines()
+                    lines = physical_lines(self._read(sf.fullpath))
                 except (OSError, ValueError):
                     continue
                 for i in range(0, len(lines), 65):

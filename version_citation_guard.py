@@ -10,6 +10,7 @@ import hashlib
 from pathlib import Path
 import re
 
+from language_registry import physical_lines
 from codebase import Repo
 from source_versions import SourceVersionStore, _decode
 
@@ -32,7 +33,7 @@ def audit_version_refs(repo: Repo, snapshot_id: int, refs: list[str], *,
             try:
                 historical=store.read_raw(snapshot_id,path)
                 live=repo._safe(path).read_bytes()
-                count=len(_decode(historical).splitlines())
+                count=len(physical_lines(_decode(historical)))
                 reason=(None if hashlib.sha256(historical).digest()==hashlib.sha256(live).digest()
                         else "checkout_does_not_match_source_version")
                 checked[path]=(reason,count)

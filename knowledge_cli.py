@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from agent_core import DEFAULT_OLLAMA_MODEL
@@ -14,9 +15,42 @@ from system_memory import RamMonitor, print_ram_status
 from codebase import Repo
 from hierarchical_knowledge import build_snapshot_tree
 from historical_feedback import HistoricalFeedback
-from knowledge_investigation import knowledge_navigation
+from knowledge_investigation import knowledge_navigation, enrich_candidate_knowledge
+from repository_knowledge_tree import RepositoryKnowledgeTree
 from model_context_budget import ModelContextBudget
 from source_versions import SourceVersionStore
+
+
+def learn_files(tree, sid, paths, model, *, rounds=1, call_limit=16):
+    """Precompute the same strict revisions used by normal investigations."""
+    if not 1 <= rounds <= 5 or not 1 <= call_limit <= 16:
+        raise ValueError("Expected 1..5 rounds and 1..16 calls per round")
+    paths = list(dict.fromkeys(paths))
+    if not paths:
+        raise ValueError("Select at least one source file")
+    report = {"snapshot_id":sid, "paths":paths, "rounds":[], "llm_calls":0,
+              "complete":False, "warm_reuse":False}
+    for _ in range(rounds):
+        roots, info = enrich_candidate_knowledge(tree, sid, paths, model, call_limit)
+        report["rounds"].append(info)
+        report["llm_calls"] += info["llm_calls"]
+        completed = (len(roots) == len(paths) and
+                     (len(paths) == 1 or info["aggregation"].get("project_completed")))
+        if completed:
+            warm, check = enrich_candidate_knowledge(tree, sid, paths, model, 0)
+            report["warm_reuse"] = (
+                check["llm_calls"] == 0 and check.get("model_identity") == info["model_identity"]
+                and warm == roots and (len(paths) == 1 or
+                (check["aggregation"].get("project") or {}).get("node_id") ==
+                info["aggregation"]["project"]["node_id"]))
+            report["complete"] = report["warm_reuse"]
+            report["file_summaries"] = {path:node["summary"] for path,node in roots.items()}
+            break
+        hard_errors = [f.get("reason") for f in info["files"].values()
+                       if f.get("reason") not in (None,"semantic-sub-budget")]
+        if not info["llm_calls"] or hard_errors:
+            break
+    return report
 
 
 def main(argv=None):
@@ -27,6 +61,19 @@ def main(argv=None):
     capture=sub.add_parser("capture")
     capture.add_argument("--include-large",action="store_true",
                          help="Opt-in source files >1 MB (bounded to 32 MB each)")
+    learn=sub.add_parser("learn",help="Build/resume strict whole-file T3 and audit warm reuse")
+    learn.add_argument("--path",action="append",dest="paths",required=True,
+                       help="Relative path in the project; repeat to integrate files")
+    source=learn.add_mutually_exclusive_group()
+    source.add_argument("--snapshot-id",type=int)
+    source.add_argument("--include-large",action="store_true",help="Opt into large source capture")
+    learn.add_argument("--host",default="http://127.0.0.1:11434")
+    learn.add_argument("--model",default=DEFAULT_OLLAMA_MODEL)
+    learn.add_argument("--num-ctx",type=int,default=2048)
+    learn.add_argument("--timeout",type=int,default=600)
+    learn.add_argument("--rounds",type=int,choices=range(1,6),default=1)
+    learn.add_argument("--max-llm-calls",type=int,choices=range(1,17),default=16,
+                       help="Calls per standalone construction round (default 16)")
     build=sub.add_parser("tree-build")
     build.add_argument("--snapshot-id",type=int,required=True)
     build.add_argument("--revision",default="deterministic-v1")
@@ -79,11 +126,21 @@ def main(argv=None):
 
     a=p.parse_args(argv)
     repo=Repo(a.project)
+    if a.command=="learn" and not a.history_db:
+        a.history_db=os.getenv("LOCAL_CODE_AGENT_VERSION_DB") or None
     store=SourceVersionStore(repo,a.history_db)
     if a.command=="capture":
         sid=store.capture(include_large=a.include_large)
         result={"snapshot_id":sid,"baseline_id":store.baseline_id(),
                 "snapshots":store.snapshots()}
+    elif a.command=="learn":
+        from agent_core import Ollama
+        llm=Ollama(a.host,a.model,timeout=a.timeout,num_ctx=a.num_ctx)
+        sid = a.snapshot_id if a.snapshot_id is not None else store.capture(include_large=a.include_large)
+        result=learn_files(RepositoryKnowledgeTree(repo,store.db_path),sid,a.paths,llm,
+                           rounds=a.rounds,call_limit=a.max_llm_calls)
+        print(json.dumps(result,ensure_ascii=False,indent=2))
+        return 0 if result["complete"] else 2
     elif a.command=="tree-build":
         llm=None
         budget=None

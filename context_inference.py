@@ -98,7 +98,7 @@ def source_units(repo, windows, refs=()):
             if lo<1 or hi<lo or hi-lo>99:
                 raise ValueError("Invalid source range")
             body=repo.read_file(path,lo,hi)
-            for raw in body.splitlines():
+            for raw in body.split("\n"):
                 match=NUMBERED.match(raw)
                 if match and lo<=int(match.group(1))<=hi:
                     selected.setdefault((path,int(match.group(1))),raw)

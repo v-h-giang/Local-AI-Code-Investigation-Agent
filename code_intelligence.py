@@ -18,14 +18,14 @@ from contextlib import closing
 from pathlib import Path
 from typing import Optional
 from architecture import _scan, _module, load_architecture
-from language_registry import grammar_for
+from language_registry import physical_lines, grammar_for
 from universal_symbols import lexical_symbols
 from repository_knowledge import ensure_module_schema, refresh_module_profiles
 from knowledge_base import expand_query_terms
 from knowledge_retrieval import safe_knowledge_terms, discover_concept_paths, related_source_paths
 from codebase import Repo
 
-SCHEMA_VERSION = '49.4'
+SCHEMA_VERSION = '49.5'
 TYPE_RE = re.compile(r'\b(class|interface|enum|record)\s+([A-Za-z_$][\w$]*)')
 JAVA_METHOD = re.compile(r'\b(?:public|private|protected|static|final|synchronized|abstract|native|default|override|async|\s)+\s*(?:<[^>]+>\s*)?(?:[\w.$<>\[\],?]+\s+)?([A-Za-z_$][\w$]*)\s*\(([^;{}()]*)\)\s*(?:throws\s+[\w.,\s]+)?\s*(?:\{|;)',re.M)
 AS_METHOD = re.compile(r'\bfunction\s+([\w$]+)\s*\(([^()]*)\)')
@@ -100,7 +100,8 @@ def _ast_symbols(path, source):
     try:
         from tree_sitter_language_pack import get_parser
         parser=get_parser(language)
-        tree=parser.parse(source.encode('utf-8'))
+        encoded = source.encode('utf-8')
+        tree=parser.parse(encoded)
     except (ImportError,ValueError,TypeError,AttributeError,RuntimeError):
         return []
     found=[]
@@ -112,10 +113,10 @@ def _ast_symbols(path, source):
     while queue:
         node=queue.pop()
         kind=allowed.get(node.type)
-        if kind:
+        if kind and not getattr(node, 'has_error', False):
             name_node=node.child_by_field_name('name')
             if name_node:
-                name=source.encode('utf-8')[name_node.start_byte:name_node.end_byte].decode('utf-8','replace')
+                name=encoded[name_node.start_byte:name_node.end_byte].decode('utf-8','replace')
                 if IDENT.fullmatch(name):
                     found.append((kind,name,node.start_point.row+1,node.end_point.row+1))
         queue.extend(reversed(node.children))
@@ -133,7 +134,7 @@ def _python_symbols(source):
     """Parse Python syntax safely without executing source text."""
     try:
         tree = ast.parse(source)
-    except (SyntaxError, UnicodeError, ValueError):
+    except (SyntaxError, UnicodeError, ValueError, RecursionError):
         return []
     symbols = []
     def visit(node, owner=''):
@@ -151,8 +152,9 @@ def _python_symbols(source):
 def _index_file(conn,repo,path,source):
     ext=Path(path).suffix.lower()
     owner=''
-    lines=source.splitlines()
-    for kind,name,start,end in _ast_symbols(path,source):
+    lines=physical_lines(source)
+    parsed = _ast_symbols(path,source)
+    for kind,name,start,end in parsed:
         snippet=lines[start-1].strip()[:240] if 0<start<=len(lines) else ''
         conn.execute('INSERT OR IGNORE INTO symbols VALUES (?,?,?,?,?,?,?,?,?)',
             (_stable_id(kind,path,name,start),path,start,end,name,kind,'',snippet,_module(path)))
@@ -239,6 +241,13 @@ def _index_file(conn,repo,path,source):
             conn.execute('INSERT INTO endpoints VALUES (?,?,?,?)',(path,i,'http-route',m.group(1)))
         if ext in ('.as','.mxml') and REMOTE.search(line):
             conn.execute('INSERT INTO endpoints VALUES (?,?,?,?)',(path,i,'remote-candidate',clean[:180]))
+
+    # Java/C#/AS lexical passes enrich owner/signature with INSERT OR REPLACE.
+    # Keep the parser's complete range when the same declaration was replaced.
+    for kind, name, start, end in parsed:
+        if 1 <= start < end <= len(lines):
+            conn.execute("UPDATE symbols SET end_line=max(end_line,?) WHERE id=?",
+                         (end, _stable_id(kind,path,name,start)))
 
 
 def _resolve(conn,architecture):
@@ -388,7 +397,7 @@ def _exact_indexed_line(repo, path, line, cache):
     """
     try:
         if path not in cache:
-            cache[path]=repo._read(repo._safe(path)).splitlines()
+            cache[path]=physical_lines(repo._read(repo._safe(path)))
         lines=cache[path]
         if type(line) is not int or not 1 <= line <= len(lines):
             return None
