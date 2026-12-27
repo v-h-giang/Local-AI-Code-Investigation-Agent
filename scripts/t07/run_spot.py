@@ -21,7 +21,7 @@ BASE="ae2401bc343f6ff56a99c0c9399e4ca295886dff"
 MS="47fa59f8e9d7b91e382834b42ecff45e22e2d890"
 WORKER="python/samples/04-hosting/durabletask/05_multi_agent_orchestration_concurrency/worker.py"
 WORKER_HASH="ea962b98d0ab611f5b4d46fa33fef26541a72e506dbf9ecdc0bad77ecfbce696"
-TYPES="c7a.2xlarge,c7i.2xlarge,c6a.2xlarge,c6i.2xlarge,m7i.2xlarge,m6i.2xlarge"
+TYPES="c7a.2xlarge,c7i.2xlarge,c6a.2xlarge,c6i.2xlarge,m7i.2xlarge,m6i.2xlarge,m7i.xlarge,m6a.xlarge,m6i.xlarge"
 CAPACITY={"InsufficientInstanceCapacity","InsufficientFreeAddressesInSubnet","Unsupported",
           "MaxSpotInstanceCountExceeded","SpotMaxPriceTooLow","VcpuLimitExceeded","InstanceLimitExceeded"}
 ACTIVE={"pending","running","stopping","stopped","shutting-down"}
@@ -38,14 +38,14 @@ def clients(profile,region):
           retries={"mode":"standard","max_attempts":3},s3={"addressing_style":"virtual"}))
     return session.client("ec2",config=c),session.client("ssm",config=c),s,session.client("sts",config=c).get_caller_identity()["Account"]
 
-def offers(ec2,types,limit,subnet=None):
+def offers(ec2,types,limit,subnet=None,min_vcpus=8):
     subs=ec2.describe_subnets(SubnetIds=[subnet])["Subnets"] if subnet else ec2.describe_subnets(Filters=[
         {"Name":"default-for-az","Values":["true"]},{"Name":"state","Values":["available"]}])["Subnets"]
     zones={s["AvailabilityZone"]:s for s in subs if s["State"]=="available" and s.get("AvailableIpAddressCount",0)>0}
     if not zones:raise RuntimeError("No available public default subnet; use --subnet-id with internet access")
     info={}
     for r in ec2.describe_instance_types(InstanceTypes=types)["InstanceTypes"]:
-        if r["MemoryInfo"]["SizeInMiB"]>=16384 and r["VCpuInfo"]["DefaultVCpus"]>=8 and "x86_64" in r["ProcessorInfo"]["SupportedArchitectures"] and "spot" in r["SupportedUsageClasses"] and not r.get("BurstablePerformanceSupported"):
+        if r["MemoryInfo"]["SizeInMiB"]>=16384 and r["VCpuInfo"]["DefaultVCpus"]>=min_vcpus and "x86_64" in r["ProcessorInfo"]["SupportedArchitectures"] and "spot" in r["SupportedUsageClasses"] and not r.get("BurstablePerformanceSupported"):
             info[r["InstanceType"]]=r
     if not info:return []
     offered=set()
@@ -124,7 +124,10 @@ def instances(ec2,s):
 def terminate(ec2,s):
     ids=set(s["ids"])
     for _ in range(6 if s.get("uncertain") and not ids else 1):
-        ids.update(x["InstanceId"] for x in instances(ec2,s) if x["State"]["Name"] in ACTIVE)
+        try:ids.update(x["InstanceId"] for x in instances(ec2,s) if x["State"]["Name"] in ACTIVE)
+        except Exception as e:
+            print("Instance lookup",err(e),flush=True)
+            if not ids:raise
         if ids:break
         if s.get("uncertain"):time.sleep(3)
     if not ids:return not s.get("uncertain",False)
@@ -185,7 +188,7 @@ def options(offer,ami,rootdev,sg,tags,token,price,ud):
         "TagSpecifications":[{"ResourceType":x,"Tags":tags} for x in ("instance","volume")],"UserData":ud}
 
 def launch(a,ec2,ssm,s3,account):
-    rows=offers(ec2,a.instance_types.split(","),a.max_price,a.subnet_id)
+    rows=offers(ec2,a.instance_types.split(","),a.max_price,a.subnet_id,a.min_vcpus)
     if not rows:raise RuntimeError("No eligible Spot quote within cap. No EC2 created.")
     for r in rows[:8]:print(r)
     print(f"Configured compute cap estimate ${a.max_price*a.max_minutes/60:.2f}, plus EBS/IP/S3/transfer and teardown time.")
@@ -259,7 +262,11 @@ def recover(a):
     ec2,_,s3,account=clients(s["profile"],s["region"])
     if s["account"]!=account:raise RuntimeError("Different AWS account")
     final=(path.parent/"final.zip").is_file()
-    if not s.get("bucket_deleted"):final=pull(s3,s,path.parent)
+    if not s.get("bucket_deleted"):
+        try:final=pull(s3,s,path.parent)
+        except Exception as e:
+            print("Artifact recovery error",err(e),flush=True)
+            if not a.abort:raise
     if a.abort or final:
         if not s.get("termination_confirmed"):s["termination_confirmed"]=terminate(ec2,s)
         if s["termination_confirmed"]:
@@ -273,6 +280,7 @@ def main():
     p.add_argument("--repo",type=Path,default=ROOT);p.add_argument("--out",type=Path,default=Path("t07_aws_results"))
     p.add_argument("--worker-source",type=Path);p.add_argument("--subnet-id");p.add_argument("--instance-types",default=TYPES)
     p.add_argument("--max-price",type=float,default=.25);p.add_argument("--max-minutes",type=int,default=120)
+    p.add_argument("--min-vcpus",type=int,choices=[4,8],default=8,help="4 allows cheaper 16 GiB m-family xlarge Spot when quota is limited")
     p.add_argument("--batch",choices=[64,128,256,512],type=int,default=128)
     p.add_argument("--cases",nargs="+",choices=["multi","sql","worker"],default=["multi","sql","worker"])
     p.add_argument("--launch",action="store_true");p.add_argument("--recover",type=Path);p.add_argument("--abort",action="store_true");a=p.parse_args()

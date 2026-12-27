@@ -41,7 +41,9 @@ py -3 scripts/t07/run_spot.py --profile GjngLaton --region ap-northeast-1 --max-
 Nếu dùng gói ZIP tải riêng, giải nén và chỉ định `--repo "đường-dẫn-app"`
 khi gọi run_spot.py. Dùng python3 thay py -3 trên Debian. Có thể thêm
 `--region us-east-1` nếu quyền và quota cho phép, hoặc `--subnet-id subnet-...`
-nếu thiếu default subnet có Internet Gateway. Chỉ Spot one-time, không
+nếu thiếu default subnet có Internet Gateway. Nếu quota Standard Spot thấp,
+thêm `--min-vcpus 4` để cho phép ứng viên xlarge 4 vCPU/16 GiB;
+test sẽ chậm hơn. Chỉ Spot one-time, không
 On-Demand fallback. Chọn quote rẻ trong cap, thử tối đa bốn tổ hợp.
 Không copy .git, .env, AWS keys, file untracked hay các dữ liệu benchmark
 không cần thiết. Dùng archive mã runtime ở Git HEAD, fixture Microsoft

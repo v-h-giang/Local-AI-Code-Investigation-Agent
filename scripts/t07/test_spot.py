@@ -40,7 +40,7 @@ class Tests(unittest.TestCase):
         self.assertEqual((opts["MinCount"],opts["MaxCount"]),(1,1));self.assertNotIn("IamInstanceProfile",opts)
     def run_fake(self,pulls):
         with tempfile.TemporaryDirectory() as tmp:
-            a=SimpleNamespace(out=Path(tmp),max_price=.25,max_minutes=120,subnet_id=None,instance_types=s.TYPES,launch=True,repo=Path(tmp),worker_source=None,
+            a=SimpleNamespace(out=Path(tmp),max_price=.25,max_minutes=120,subnet_id=None,instance_types=s.TYPES,min_vcpus=8,launch=True,repo=Path(tmp),worker_source=None,
                   region="ap-northeast-1",profile="GjngLaton",batch=128,cases=["multi","sql","worker"])
             e=FakeEC2();ssm=SimpleNamespace(get_parameter=lambda **k:{"Parameter":{"Value":"ami-test"}})
             def bucket(s3,state,path,region):state["bucket_created"]=True
@@ -57,7 +57,7 @@ class Tests(unittest.TestCase):
     def test_ctrl_c_cleanup_preserves_checkpoint(self):
         code,state=self.run_fake([KeyboardInterrupt(),False]);self.assertEqual(code,2);self.assertFalse(state["bucket_deleted"])
     def test_preview_no_resources(self):
-        a=SimpleNamespace(max_price=.25,max_minutes=120,subnet_id=None,instance_types=s.TYPES,launch=False)
+        a=SimpleNamespace(max_price=.25,max_minutes=120,subnet_id=None,instance_types=s.TYPES,min_vcpus=8,launch=False)
         with patch.object(s,"offers",return_value=[{"price":.10}]),redirect_stdout(StringIO()):
             self.assertEqual(s.launch(a,None,None,None,"acct"),0)
 if __name__=="__main__":unittest.main()
