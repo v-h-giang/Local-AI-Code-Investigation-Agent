@@ -15,7 +15,7 @@ from knowledge_investigation import enrich_candidate_knowledge
 from knowledge_semantics import RETRY_SYSTEM, staged_segments, summarize_unit
 from model_context_budget import ModelContextBudget
 from repository_knowledge_tree import RepositoryKnowledgeTree
-from source_partitions import partition_source_text, semantic_snapshot_structure
+from source_partitions import partition_source_text, semantic_snapshot_structure, documentation_only_identifiers
 
 
 class Recorder:
@@ -284,6 +284,53 @@ class WholeFileCompletion(unittest.TestCase):
         self.assertTrue(retried["semantic_complete"])
         self.assertEqual(retried["llm_calls"],0)
 
+    def test_ast_docstring_names_are_not_executable_claims(self):
+        source = '"""LegacyExecutor and UsedClient. café."""\n' \
+                 "def run(): 'OtherLegacy'; return UsedClient()\n"
+        self.assertEqual(documentation_only_identifiers("a.py", source),
+                         ("LegacyExecutor", "OtherLegacy"))
+        self.assertEqual(documentation_only_identifiers("a.sql", source), ())
+        sid = self.capture("a.py", source)
+        def answer(messages, **options):
+            prompt = messages[-1]["content"]
+            if "Previous response used a docs-only name" in prompt:
+                return {"content":"run calls UsedClient.", "_done_reason":"stop"}
+            return {"content":"run calls LegacyExecutor.", "_done_reason":"stop"}
+        with patch.object(self.model,"call",side_effect=answer):
+            report = learn_files(self.tree,sid,["a.py"],self.model)
+        self.assertTrue(report["complete"],report)
+        with closing(sqlite3.connect(self.db)) as con:
+            self.assertFalse(con.execute("SELECT 1 FROM knowledge_tree_nodes WHERE summary LIKE '%LegacyExecutor%'").fetchone())
+        self.assertEqual(learn_files(self.tree,sid,["a.py"],self.model)["llm_calls"],0)
+
+    def test_cached_docstring_claim_is_guarded_in_new_revision(self):
+        sid = self.capture("a.py", '"""LegacyExecutor."""\ndef run(): return RealClient()\n')
+        def incorrect(*args, **kwargs):
+            return {"content":"run calls LegacyExecutor.", "_done_reason":"stop"}
+        with patch("knowledge_semantics.SCHEMA", "whole-file-t3-v4"), \
+             patch("hierarchical_knowledge.documentation_only_identifiers", return_value=()), \
+             patch.object(self.model,"call",side_effect=incorrect):
+            self.assertTrue(learn_files(self.tree,sid,["a.py"],self.model)["complete"])
+        with closing(sqlite3.connect(self.db)) as con:
+            before=dict(con.execute("SELECT node_id,summary FROM knowledge_tree_nodes"))
+        corrections=[]
+        def corrected(messages, **options):
+            prompt=messages[-1]["content"]
+            if "Previous response used a docs-only name" in prompt:
+                corrections.append(prompt)
+            else:
+                self.assertNotIn("LegacyExecutor",prompt)
+            return {"content":"run calls RealClient.", "_done_reason":"stop"}
+        with patch.object(self.model,"call",side_effect=corrected):
+            report=learn_files(self.tree,sid,["a.py"],self.model)
+        self.assertTrue(corrections)
+        self.assertTrue(report["complete"],report)
+        self.assertGreater(report["llm_calls"],0)
+        with closing(sqlite3.connect(self.db)) as con:
+            after=dict(con.execute("SELECT node_id,summary FROM knowledge_tree_nodes"))
+        self.assertEqual(before,{k:after[k] for k in before})
+        self.assertTrue(all("LegacyExecutor" not in after[k] for k in after.keys()-before.keys()))
+
     def test_semantic_prompt_schema_migration_keeps_old_revision(self):
         sid = self.capture("logic.sql", "SELECT 1;\n")
         def learn():
@@ -296,7 +343,7 @@ class WholeFileCompletion(unittest.TestCase):
             before = dict(con.execute("SELECT node_id,summary FROM knowledge_tree_nodes"))
         new = learn()
         self.assertTrue(new["complete"])
-        self.assertGreater(new["llm_calls"],0)
+        self.assertEqual(new["llm_calls"],0)  # identical input, new revision
         self.assertEqual(learn()["llm_calls"],0)
         with closing(sqlite3.connect(self.db)) as con:
             after = dict(con.execute("SELECT node_id,summary FROM knowledge_tree_nodes"))

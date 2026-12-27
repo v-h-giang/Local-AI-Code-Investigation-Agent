@@ -220,3 +220,46 @@ def semantic_snapshot_structure(store: SourceVersionStore, snapshot_id: int, pat
     if budget is not None:
         parts = list(_bounded_parts(parts, lines, budget))
     return parts,groups
+
+
+def documentation_only_identifiers(path, source):
+    """Conservatively distinguish Python AST docstrings from executable source.
+
+    Only identifier-shaped names found exclusively inside actual docstring AST
+    nodes are classified. Strings elsewhere and comments in the remaining text
+    count as possible non-doc references, so ambiguous names are not flagged.
+    The source and evidence coordinates are never changed.
+    """
+    import ast
+    from pathlib import Path
+
+    if Path(path).suffix.lower() not in (".py", ".pyi"):
+        return ()
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, UnicodeError, RecursionError):
+        return ()
+    docs = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.body and isinstance(node.body[0], ast.Expr):
+                value = node.body[0].value
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    docs.append(value)
+    if not docs:
+        return ()
+    # AST offsets are UTF-8 byte offsets, not Python character offsets.
+    raw = source.encode("utf-8")
+    starts = [0]
+    starts.extend(m.end() for m in re.finditer(rb"\r\n|\n|\r", raw))
+    other = bytearray(raw)
+    for node in docs:
+        lo = starts[node.lineno-1] + node.col_offset
+        hi = starts[node.end_lineno-1] + node.end_col_offset
+        other[lo:hi] = b" " * (hi-lo)
+    # Avoid classifying ordinary prose words (e.g. Returns) as code names.
+    shaped = re.compile(r"\b(?:[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+|[A-Za-z_][A-Za-z0-9]*_[A-Za-z0-9_]+)\b")
+    candidates = {name for n in docs for name in shaped.findall(n.value)}
+    other_text = other.decode("utf-8")
+    return tuple(sorted(name for name in candidates
+                        if not re.search(r"\b"+re.escape(name)+r"\b", other_text)))

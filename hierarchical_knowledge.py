@@ -11,6 +11,7 @@ from __future__ import annotations
 from contextlib import closing
 import hashlib
 import json
+import re
 from pathlib import Path
 import sqlite3
 
@@ -18,7 +19,7 @@ from language_registry import physical_lines
 from codebase import Repo
 from model_context_budget import ModelContextBudget
 from repository_knowledge_tree import RepositoryKnowledgeTree
-from source_partitions import partition_snapshot, semantic_snapshot_structure
+from source_partitions import partition_snapshot, semantic_snapshot_structure, documentation_only_identifiers
 from source_versions import _decode
 from knowledge_semantics import SemanticCalls, summarize_unit, stage_segment, SCHEMA
 from local_workflow import digest
@@ -177,7 +178,7 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
     incomplete=[]
     file_hashes={path:hashlib.sha256(store.read_raw(snapshot_id,path)).hexdigest() for path in files}
 
-    def try_llm(items, context, fallback, stage="segment", *, children_complete=True, scope=""):
+    def try_llm(items, context, fallback, stage="segment", *, children_complete=True, scope="", doc_only=()):
         if semantic is None:
             return fallback,"T1"
         if not children_complete:
@@ -188,9 +189,22 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
             return fallback,"T1"
         semantic.scope=digest({"unit":context,"source_scope":scope})
         try:
-            rendered=summarize_unit(semantic,context_budget,items,context=context,
-                                    limit=summary_chars,source_lines=stage=="segment",
-                                    allow_fragments=require_complete)
+            # These names occur only in AST docstrings, not in implementation.
+            # Keep original source/evidence available, but do not turn them into
+            # behavior claims. Bound the hint to avoid an unbounded prompt.
+            names=tuple(name for name in doc_only if len(name)<=80)[:12]
+            guarded=context
+            for attempt in range(2 if names else 1):
+                rendered=summarize_unit(semantic,context_budget,items,context=guarded,
+                                        limit=summary_chars,source_lines=stage=="segment",
+                                        allow_fragments=require_complete)
+                if not any(re.search(r"\b"+re.escape(name)+r"\b",rendered) for name in names):
+                    break
+                guarded = (context + ". Implementation overview only; docs-only names (omit from summary): "
+                           + ", ".join(names) + ". Short clauses, no repeated paths, target 80 tokens. "
+                           "Previous response used a docs-only name. Do not repeat any listed name")
+            else:
+                raise ValueError("Summary repeats documentation-only identifiers as implementation")
             counter["llm_summaries"]+=1
             return rendered,"T3"
         except (ValueError,TypeError,RuntimeError) as exc:
@@ -202,6 +216,10 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
     segments={}
     for path in files:
         parts=partitioned[path]
+        doc_only=(documentation_only_identifiers(path,_decode(store.read_raw(snapshot_id,path)))
+                  if require_complete else ())
+        def file_summarize(items, context, fallback, stage="segment", **kwargs):
+            return try_llm(items,context,fallback,stage,doc_only=doc_only,**kwargs)
         rendered=[]
         for part in parts:
             title=f"{path}:{part.start_line}-{part.end_line}"
@@ -217,7 +235,7 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                             if part.symbol_hints else "")+
                            (" | Source declaration: "+declaration if declaration else ""))
             evidence=[{"path":path,"start_line":part.start_line,"end_line":part.end_line}]
-            summary,tier=try_llm(part.numbered_text.split("\n"),title,
+            summary,tier=file_summarize(part.numbered_text.split("\n"),title,
                                   deterministic[:summary_chars],"segment",
                                   scope=digest(part.numbered_text))
             if require_complete and model_identity and tier=="T3":
@@ -229,7 +247,7 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
             if not rendered:
                 incomplete.append({"stage":"file","unit":path,"reason":"empty-source"})
             group_summaries[path], (summaries[path], file_tiers[path]) = summarize_file(
-                path, grouped[path], rendered, file_hashes[path], context_budget, try_llm)
+                path, grouped[path], rendered, file_hashes[path], context_budget, file_summarize)
             continue
         groups=[]
         for group in grouped[path]:
