@@ -1,0 +1,289 @@
+"""One-time AWS Spot acceptance from the user's computer. Default: price preview."""
+from __future__ import annotations
+import argparse
+import base64
+from datetime import datetime,timedelta,timezone
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from urllib import request
+from zipfile import ZipFile,ZIP_DEFLATED
+
+ROOT=Path(__file__).resolve().parents[2]
+BASE="ae2401bc343f6ff56a99c0c9399e4ca295886dff"
+MS="47fa59f8e9d7b91e382834b42ecff45e22e2d890"
+WORKER="python/samples/04-hosting/durabletask/05_multi_agent_orchestration_concurrency/worker.py"
+WORKER_HASH="ea962b98d0ab611f5b4d46fa33fef26541a72e506dbf9ecdc0bad77ecfbce696"
+TYPES="c7a.2xlarge,c7i.2xlarge,c6a.2xlarge,c6i.2xlarge,m7i.2xlarge,m6i.2xlarge"
+CAPACITY={"InsufficientInstanceCapacity","InsufficientFreeAddressesInSubnet","Unsupported",
+          "MaxSpotInstanceCountExceeded","SpotMaxPriceTooLow","VcpuLimitExceeded","InstanceLimitExceeded"}
+ACTIVE={"pending","running","stopping","stopped","shutting-down"}
+
+def err(e):return getattr(e,"response",{}).get("Error",{}).get("Code",type(e).__name__)
+def state_write(p,d):
+    t=p.with_suffix(".tmp");t.write_text(json.dumps(d,indent=2,default=str),encoding="utf-8");t.replace(p)
+def clients(profile,region):
+    import boto3
+    from botocore.config import Config
+    session=boto3.Session(profile_name=profile,region_name=region)
+    c=Config(connect_timeout=10,read_timeout=45,retries={"mode":"standard","max_attempts":3})
+    s=session.client("s3",config=Config(signature_version="s3v4",connect_timeout=10,read_timeout=60,
+          retries={"mode":"standard","max_attempts":3},s3={"addressing_style":"virtual"}))
+    return session.client("ec2",config=c),session.client("ssm",config=c),s,session.client("sts",config=c).get_caller_identity()["Account"]
+
+def offers(ec2,types,limit,subnet=None):
+    subs=ec2.describe_subnets(SubnetIds=[subnet])["Subnets"] if subnet else ec2.describe_subnets(Filters=[
+        {"Name":"default-for-az","Values":["true"]},{"Name":"state","Values":["available"]}])["Subnets"]
+    zones={s["AvailabilityZone"]:s for s in subs if s["State"]=="available" and s.get("AvailableIpAddressCount",0)>0}
+    if not zones:raise RuntimeError("No available public default subnet; use --subnet-id with internet access")
+    info={}
+    for r in ec2.describe_instance_types(InstanceTypes=types)["InstanceTypes"]:
+        if r["MemoryInfo"]["SizeInMiB"]>=16384 and r["VCpuInfo"]["DefaultVCpus"]>=8 and "x86_64" in r["ProcessorInfo"]["SupportedArchitectures"] and "spot" in r["SupportedUsageClasses"] and not r.get("BurstablePerformanceSupported"):
+            info[r["InstanceType"]]=r
+    if not info:return []
+    offered=set()
+    for pg in ec2.get_paginator("describe_instance_type_offerings").paginate(LocationType="availability-zone",Filters=[
+        {"Name":"instance-type","Values":list(info)},{"Name":"location","Values":list(zones)}]):
+        offered.update((x["Location"],x["InstanceType"]) for x in pg["InstanceTypeOfferings"])
+    latest={}
+    for pg in ec2.get_paginator("describe_spot_price_history").paginate(InstanceTypes=list(info),ProductDescriptions=["Linux/UNIX"],StartTime=datetime.now(timezone.utc)-timedelta(hours=3)):
+        for r in pg["SpotPriceHistory"]:
+            k=(r["AvailabilityZone"],r["InstanceType"])
+            if k in offered and (k not in latest or latest[k]["Timestamp"]<r["Timestamp"]):latest[k]=r
+    result=[]
+    for (az,typ),r in latest.items():
+        if float(r["SpotPrice"])<=limit:
+            s=zones[az];result.append(dict(az=az,type=typ,price=float(r["SpotPrice"]),
+                memory=info[typ]["MemoryInfo"]["SizeInMiB"]/1024,vcpu=info[typ]["VCpuInfo"]["DefaultVCpus"],
+                timestamp=r["Timestamp"].isoformat(),subnet=s["SubnetId"],vpc=s["VpcId"]))
+    return sorted(result,key=lambda x:(x["price"],-x["memory"],x["type"],x["az"]))
+
+def build_bundle(repo,worker_path):
+    commit=subprocess.check_output(["git","rev-parse","HEAD"],cwd=repo,text=True).strip()
+    if not re.fullmatch("[0-9a-f]{40}",commit):raise RuntimeError("Cannot resolve app commit")
+    if commit!=BASE and subprocess.run(["git","merge-base","--is-ancestor",BASE,commit],cwd=repo,capture_output=True).returncode:
+        raise RuntimeError("Repository does not contain T07 base ae2401b; git fetch/pull first")
+    tracked=subprocess.check_output(["git","archive","--format=zip","--prefix=app/",commit],cwd=repo)
+    if worker_path:worker=Path(worker_path).read_bytes()
+    else:
+        with request.urlopen(f"https://raw.githubusercontent.com/microsoft/agent-framework/{MS}/{WORKER}",timeout=45) as f:worker=f.read(500000)
+    if hashlib.sha256(worker).hexdigest()!=WORKER_HASH:raise RuntimeError("Pinned Microsoft fixture hash mismatch")
+    out=io.BytesIO();here=Path(__file__).resolve().parent
+    prov=dict(commit=commit,ms_commit=MS,worker_sha256=WORKER_HASH,harness={n:hashlib.sha256((here/n).read_bytes()).hexdigest() for n in ("accept.py","cloud.py")})
+    with ZipFile(io.BytesIO(tracked)) as src,ZipFile(out,"w",ZIP_DEFLATED) as z:
+        for x in src.infolist():
+            path=Path(x.filename)
+            if x.is_dir() or (x.external_attr>>16)&0o170000==0o120000:continue
+            if (len(path.parts)==2 and path.suffix in (".py",".json") and not path.name.startswith(".")) or x.filename=="app/scripts/semantic_knowledge_probe.py":
+                z.writestr(x.filename,src.read(x))
+        for name in ("accept.py","cloud.py"):z.writestr("app/scripts/t07/"+name,(here/name).read_bytes())
+        z.writestr("worker.py",worker);z.writestr("input-provenance.json",json.dumps(prov,indent=2))
+    return commit,out.getvalue(),prov
+
+def user_data(cfg,in_url,log_url):
+    enc=lambda v:shlex.quote(base64.b64encode(v.encode()).decode())
+    script=f"""#!/bin/bash
+set -eu
+umask 077
+BASE=/opt/t07-run
+mkdir -p "$BASE/results"
+exec >>"$BASE/results/bootstrap.log" 2>&1
+shutdown -P +{cfg['minutes']} "T07 time limit"
+finish() {{
+  rc=$?
+  trap - EXIT
+  set +e
+  echo "bootstrap exit=$rc"
+  url=$(printf %s {enc(log_url)} | base64 -d)
+  curl -fsS --connect-timeout 5 --max-time 20 -X PUT -T "$BASE/results/bootstrap.log" "$url" >/dev/null 2>&1
+  sync
+  systemctl poweroff
+}}
+trap finish EXIT
+printf %s {enc(json.dumps(cfg,separators=(',',':')))} | base64 -d >"$BASE/config.json"
+url=$(printf %s {enc(in_url)} | base64 -d)
+curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 -o "$BASE/input.zip" "$url"
+unset url
+echo {shlex.quote(cfg['input_sha256']+'  /opt/t07-run/input.zip')} | sha256sum -c -
+python3 -m zipfile -e "$BASE/input.zip" "$BASE"
+python3 -u "$BASE/app/scripts/t07/cloud.py"
+"""
+    if len(script.encode())>16000:raise RuntimeError("EC2 user data too large")
+    return script
+
+def instances(ec2,s):
+    return [x for pg in ec2.get_paginator("describe_instances").paginate(Filters=[{"Name":"tag:T07RunId","Values":[s["run"]]}])
+            for r in pg["Reservations"] for x in r["Instances"]]
+def terminate(ec2,s):
+    ids=set(s["ids"])
+    for _ in range(6 if s.get("uncertain") and not ids else 1):
+        ids.update(x["InstanceId"] for x in instances(ec2,s) if x["State"]["Name"] in ACTIVE)
+        if ids:break
+        if s.get("uncertain"):time.sleep(3)
+    if not ids:return not s.get("uncertain",False)
+    print("Terminating",sorted(ids),flush=True)
+    ec2.terminate_instances(InstanceIds=sorted(ids))
+    ec2.get_waiter("instance_terminated").wait(InstanceIds=sorted(ids),WaiterConfig={"Delay":10,"MaxAttempts":30})
+    return True
+
+def delete_groups(ec2,s):
+    groups=set(s["groups"])
+    try:groups.update(x["GroupId"] for x in ec2.describe_security_groups(Filters=[{"Name":"tag:T07RunId","Values":[s["run"]]}])["SecurityGroups"])
+    except Exception:pass
+    for g in groups:
+        for _ in range(6):
+            try:ec2.delete_security_group(GroupId=g);break
+            except Exception as e:
+                if err(e)=="InvalidGroup.NotFound":break
+                if err(e)!="DependencyViolation":print("SG cleanup",g,err(e));break
+                time.sleep(5)
+
+def pull(s3,s,root):
+    for key in ("checkpoint.zip","final.zip","bootstrap.log"):
+        try:h=s3.head_object(Bucket=s["bucket"],Key=key)
+        except Exception as e:
+            if err(e) in ("404","NoSuchKey","NotFound"):continue
+            raise
+        p=root/key
+        if s["downloaded"].get(key)==h["ETag"] and p.exists():continue
+        tmp=root/(key+".part");s3.download_file(s["bucket"],key,str(tmp))
+        if tmp.stat().st_size!=h["ContentLength"]:continue
+        if key.endswith(".zip"):
+            with ZipFile(tmp) as z:
+                if z.testzip() is not None or "checkpoint_manifest.json" not in z.namelist():raise RuntimeError("Invalid artifact archive")
+        tmp.replace(p);s["downloaded"][key]=h["ETag"];print("Saved",p,h["ContentLength"],flush=True)
+    return (root/"final.zip").is_file()
+
+def clean_s3(s3,s):
+    if not s["bucket_created"] or s.get("bucket_deleted"):return
+    for pg in s3.get_paginator("list_objects_v2").paginate(Bucket=s["bucket"]):
+        objs=[{"Key":v["Key"]} for v in pg.get("Contents",[])]
+        if objs:s3.delete_objects(Bucket=s["bucket"],Delete={"Objects":objs,"Quiet":True})
+    s3.delete_bucket(Bucket=s["bucket"]);s["bucket_deleted"]=True
+
+def configure_bucket(s3,s,path,region):
+    kw={"Bucket":s["bucket"]}
+    if region!="us-east-1":kw["CreateBucketConfiguration"]={"LocationConstraint":region}
+    s3.create_bucket(**kw);s["bucket_created"]=True;state_write(path,s)
+    s3.put_public_access_block(Bucket=s["bucket"],PublicAccessBlockConfiguration={"BlockPublicAcls":True,"IgnorePublicAcls":True,"BlockPublicPolicy":True,"RestrictPublicBuckets":True})
+    s3.put_bucket_encryption(Bucket=s["bucket"],ServerSideEncryptionConfiguration={"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]})
+    s3.put_bucket_lifecycle_configuration(Bucket=s["bucket"],LifecycleConfiguration={"Rules":[{"ID":"expire-test-data","Status":"Enabled","Filter":{"Prefix":""},"Expiration":{"Days":7},"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":1}}]})
+
+def options(offer,ami,rootdev,sg,tags,token,price,ud):
+    return {"ImageId":ami,"InstanceType":offer["type"],"MinCount":1,"MaxCount":1,"ClientToken":token,
+        "NetworkInterfaces":[{"DeviceIndex":0,"SubnetId":offer["subnet"],"Groups":[sg],"AssociatePublicIpAddress":True,"DeleteOnTermination":True}],
+        "InstanceMarketOptions":{"MarketType":"spot","SpotOptions":{"MaxPrice":format(price,".6f"),"SpotInstanceType":"one-time","InstanceInterruptionBehavior":"terminate"}},
+        "InstanceInitiatedShutdownBehavior":"terminate","BlockDeviceMappings":[{"DeviceName":rootdev,"Ebs":{"VolumeSize":40,"VolumeType":"gp3","Encrypted":True,"DeleteOnTermination":True}}],
+        "MetadataOptions":{"HttpEndpoint":"enabled","HttpTokens":"required","HttpPutResponseHopLimit":1},
+        "TagSpecifications":[{"ResourceType":x,"Tags":tags} for x in ("instance","volume")],"UserData":ud}
+
+def launch(a,ec2,ssm,s3,account):
+    rows=offers(ec2,a.instance_types.split(","),a.max_price,a.subnet_id)
+    if not rows:raise RuntimeError("No eligible Spot quote within cap. No EC2 created.")
+    for r in rows[:8]:print(r)
+    print(f"Configured compute cap estimate ${a.max_price*a.max_minutes/60:.2f}, plus EBS/IP/S3/transfer and teardown time.")
+    if not a.launch:print("Preview only. Add --launch to create billable resources.");return 0
+    commit,blob,prov=build_bundle(a.repo,a.worker_source)
+    run=uuid.uuid4().hex;root=a.out.resolve()/("t07-"+run[:12]);root.mkdir(parents=True);path=root/"aws-state.json"
+    s=dict(run=run,profile=a.profile,region=a.region,account=account,bucket="t07-accept-"+run,bucket_created=False,bucket_deleted=False,
+          ids=[],groups=[],downloaded={},commit=commit,uncertain=False,minutes=a.max_minutes,max_price=a.max_price);state_write(path,s)
+    print("Recovery file:",path,flush=True);final=False;terminated=False
+    try:
+        ami=ssm.get_parameter(Name="/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64")["Parameter"]["Value"]
+        image=ec2.describe_images(ImageIds=[ami])["Images"][0]
+        if image["Architecture"]!="x86_64" or image["RootDeviceType"]!="ebs":raise RuntimeError("Unexpected AMI")
+        configure_bucket(s3,s,path,a.region)
+        s3.put_object(Bucket=s["bucket"],Key="input.zip",Body=blob,ContentType="application/zip")
+        sign=lambda method,key:s3.generate_presigned_url(method,Params={"Bucket":s["bucket"],"Key":key},ExpiresIn=a.max_minutes*60+3600)
+        with request.urlopen(request.Request(sign("put_object","probe"),data=b"probe",method="PUT"),timeout=30):pass
+        assert s3.get_object(Bucket=s["bucket"],Key="probe")["Body"].read()==b"probe"
+        s3.delete_object(Bucket=s["bucket"],Key="probe")
+        state_write(root/"input-provenance.json",prov)
+        cfg=dict(minutes=a.max_minutes,commit=commit,input_sha256=hashlib.sha256(blob).hexdigest(),
+                 batch=a.batch,cases=a.cases,checkpoint_put=sign("put_object","checkpoint.zip"),final_put=sign("put_object","final.zip"))
+        ud=user_data(cfg,sign("get_object","input.zip"),sign("put_object","bootstrap.log"))
+        tags=[{"Key":"Name","Value":"t07-"+run[:12]},{"Key":"T07RunId","Value":run}]
+        vpcs={}
+        for i,r in enumerate(rows[:4]):
+            if r["vpc"] not in vpcs:
+                g=ec2.create_security_group(GroupName="t07-"+run[:16],Description="Temporary T07, no inbound",VpcId=r["vpc"],TagSpecifications=[{"ResourceType":"security-group","Tags":tags}])["GroupId"]
+                s["groups"].append(g);vpcs[r["vpc"]]=g;state_write(path,s)
+            token=run+"-"+str(i);s.update(uncertain=True,offer=r,client_token=token);state_write(path,s)
+            try:
+                instance=ec2.run_instances(**options(r,ami,image["RootDeviceName"],vpcs[r["vpc"]],tags,token,a.max_price,ud))["Instances"][0]
+            except Exception as e:
+                if err(e) in CAPACITY:
+                    s["uncertain"]=False;state_write(path,s);print("Spot unavailable",r["type"],r["az"],err(e),flush=True);continue
+                raise
+            s["ids"].append(instance["InstanceId"]);s["uncertain"]=False;state_write(path,s)
+            print("EC2",instance["InstanceId"],r,flush=True);break
+        if not s["ids"]:raise RuntimeError("No Spot capacity; no On-Demand fallback")
+        deadline=time.monotonic()+a.max_minutes*60
+        while time.monotonic()<deadline:
+            final=pull(s3,s,root);state_write(path,s)
+            if final:break
+            listed=instances(ec2,s)
+            if listed and all(x["State"]["Name"] in ("terminated","shutting-down") for x in listed):
+                time.sleep(3);final=pull(s3,s,root);break
+            time.sleep(15)
+    except KeyboardInterrupt:print("Ctrl+C: retrieving checkpoint and terminating",flush=True)
+    except Exception as e:
+        print("Launch/run error",err(e),flush=True)
+        if isinstance(e,RuntimeError):print(str(e),flush=True)
+    finally:
+        if s["bucket_created"]:
+            try:final=pull(s3,s,root)
+            except Exception as e:print("Download error",err(e),flush=True)
+        try:terminated=terminate(ec2,s)
+        except Exception as e:print("TERMINATION UNCONFIRMED",err(e),flush=True)
+        s["termination_confirmed"]=terminated
+        if terminated:
+            delete_groups(ec2,s)
+            if final or (not s["ids"] and not s["uncertain"]):
+                try:clean_s3(s3,s)
+                except Exception as e:print("S3 cleanup",err(e),flush=True)
+        state_write(path,s)
+        print("State",path,"terminated",terminated,"final",final,flush=True)
+        if not final and s["bucket_created"] and not s["bucket_deleted"]:print("Partial data kept in S3 for 7 days:",s["bucket"])
+    return 0 if final and terminated else 2
+
+def recover(a):
+    path=a.recover.resolve();s=json.loads(path.read_text())
+    ec2,_,s3,account=clients(s["profile"],s["region"])
+    if s["account"]!=account:raise RuntimeError("Different AWS account")
+    final=(path.parent/"final.zip").is_file()
+    if not s.get("bucket_deleted"):final=pull(s3,s,path.parent)
+    if a.abort or final:
+        if not s.get("termination_confirmed"):s["termination_confirmed"]=terminate(ec2,s)
+        if s["termination_confirmed"]:
+            delete_groups(ec2,s)
+            if final:clean_s3(s3,s)
+    state_write(path,s);print("Recovery",path,"final",final,"terminated",s.get("termination_confirmed"));return 0 if final else 2
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--profile",default="GjngLaton");p.add_argument("--region",default="ap-northeast-1")
+    p.add_argument("--repo",type=Path,default=ROOT);p.add_argument("--out",type=Path,default=Path("t07_aws_results"))
+    p.add_argument("--worker-source",type=Path);p.add_argument("--subnet-id");p.add_argument("--instance-types",default=TYPES)
+    p.add_argument("--max-price",type=float,default=.25);p.add_argument("--max-minutes",type=int,default=120)
+    p.add_argument("--batch",choices=[64,128,256,512],type=int,default=128)
+    p.add_argument("--cases",nargs="+",choices=["multi","sql","worker"],default=["multi","sql","worker"])
+    p.add_argument("--launch",action="store_true");p.add_argument("--recover",type=Path);p.add_argument("--abort",action="store_true");a=p.parse_args()
+    if not 10<=a.max_minutes<=360 or not 0<a.max_price<=2:p.error("Use 10..360 min and price >0 <=2 USD/hour")
+    if a.recover:return recover(a)
+    if a.abort:p.error("--abort requires --recover")
+    return launch(a,*clients(a.profile,a.region))
+
+if __name__=="__main__":
+    try:sys.exit(main())
+    except Exception as e:
+        print("ERROR",err(e),file=sys.stderr)
+        if isinstance(e,RuntimeError):print(str(e),file=sys.stderr)
+        sys.exit(2)
