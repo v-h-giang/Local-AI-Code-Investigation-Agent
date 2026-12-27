@@ -63,15 +63,29 @@ T07 tổng hợp lần lượt từ đoạn, nhóm hoặc hàm, file, thư mục
 Mỗi nút cha nhận các nút con trực tiếp theo thứ tự dòng. Nếu nhiều nút con
 vượt context, cây lưu thêm các nhóm trung gian có bằng chứng. Trạng thái
 hoàn thành, các nút, liên kết, bằng chứng và mục tìm kiếm được ghi trong
-cùng giao dịch cho mỗi cây. Phiên bản cây `whole-file-t3-v4` và aggregate
-`integrated-knowledge-v3` tách khỏi cây cũ. Các đầu vào v3 trùng hoàn toàn
-vẫn dùng lại được. `tree_audit` kiểm tra độ phủ dòng, bằng chứng và quan hệ
-cha con. Độ chính xác nội dung tóm tắt cần được đánh giá riêng trên source.
+cùng giao dịch cho mỗi cây. Phiên bản cây và input cache
+`whole-file-t3-v8`, aggregate `integrated-knowledge-v7` tách khỏi cây cũ.
+Cache cũ được giữ trong lịch sử nhưng không dùng để nghiệm thu lại v8;
+cache v8 của đúng snapshot/scope/input/model vẫn tái sử dụng được.
+`tree_audit` kiểm tra độ phủ dòng, bằng chứng và quan hệ cha con.
+
+Từ v8, retry dùng các mệnh đề ngắn thay vì ép mọi nội dung thành một câu.
+Với Python, các điều kiện, vòng lặp và exception handler ngắn từ AST của
+source snapshot được gắn riêng vào summary, có đường dẫn và phạm vi dòng;
+không phụ thuộc vào việc LLM có giữ chúng trong prose hay không. Anchor
+là cú pháp chuẩn hóa, không phải mã đã thực thi hoặc citation được xác
+minh. Phần anchor tối đa 1.000 ký tự mỗi node; nếu vượt giới hạn, ghi số
+anchor chưa hiển thị. Khi guard nhận thấy LLM biến một phép gán có hai
+nhánh rõ ràng thành bất định, thử sửa trong ngân sách hiện tại; nếu vẫn
+vi phạm thì không công bố cây hoàn chỉnh. Guard này chỉ nhằm loại một
+mẫu lỗi cụ thể, không chứng minh độ chính xác ngữ nghĩa tổng quát và
+không áp dụng AST cho ngôn ngữ khác. Cần đánh giá lại trên source với
+Nemotron thật, không lấy PASS cấu trúc/offline làm PASS ngữ nghĩa.
 
 Kiểm thử offline riêng cho T06 và T07
 
 ```bash
-python3 -m unittest tests.test_whole_file_completion -v
+python3 -m unittest tests.test_whole_file_completion tests.test_t07_control_anchors -v
 ```
 
 ## Luồng chạy hiện tại (2026-12-16)

@@ -343,7 +343,7 @@ class WholeFileCompletion(unittest.TestCase):
             before = dict(con.execute("SELECT node_id,summary FROM knowledge_tree_nodes"))
         new = learn()
         self.assertTrue(new["complete"])
-        self.assertEqual(new["llm_calls"],0)  # identical input, new revision
+        self.assertGreater(new["llm_calls"],0)  # old retry outputs cannot be distinguished; rebuild
         self.assertEqual(learn()["llm_calls"],0)
         with closing(sqlite3.connect(self.db)) as con:
             after = dict(con.execute("SELECT node_id,summary FROM knowledge_tree_nodes"))

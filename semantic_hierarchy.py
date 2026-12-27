@@ -57,7 +57,7 @@ def summarize_file(path, groups, rendered, file_hash, budget, summarize):
             return nodes[0].summary, nodes[0].tier
         return summarize([n.item() for n in nodes], context, context, stage,
                          children_complete=bool(nodes) and all(n.tier == "T3" for n in nodes),
-                         scope=scope)
+                         scope=scope, line_range=(nodes[0].start,nodes[-1].end))
 
     def build(nodes, lo, hi, context, stage, scope):
         nodes.sort(key=lambda n: n.start)

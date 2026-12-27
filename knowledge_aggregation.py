@@ -13,8 +13,10 @@ import sqlite3
 
 from knowledge_semantics import SemanticCalls, summarize_unit
 from local_workflow import digest
+from source_versions import _decode
+from source_control_anchors import python_control_anchors, ambiguous_control_targets, add_source_controls
 
-AGGREGATE_SCHEMA = "integrated-knowledge-v6"
+AGGREGATE_SCHEMA = "integrated-knowledge-v7"
 
 
 def compose_knowledge(tree, snapshot_id, files, llm, budget, identity, max_calls):
@@ -32,6 +34,7 @@ def compose_knowledge(tree, snapshot_id, files, llm, budget, identity, max_calls
                 or node.get("trust_tier")!="T3" or node.get("status")!="source_bound"):
             raise ValueError("Only published current-snapshot T3 file knowledge is eligible")
         groups[str(PurePosixPath(path).parent)].append(node)
+    controls={p:python_control_anchors(p,_decode(tree.store.read_raw(snapshot_id,p))) for p in files}
     totals=defaultdict(int)
     for path in inventory:
         totals[str(PurePosixPath(path).parent)]+=1
@@ -74,12 +77,22 @@ def compose_knowledge(tree, snapshot_id, files, llm, budget, identity, max_calls
                 # Identical source scope does not require another AI pass.
                 summary=children[0]["summary"]
             else:
-                summary=summarize_unit(calls,budget,items,
-                    context=f"{kind} {name}, {len(paths)} of {total} source files. "
+                anchors=tuple(a for p in paths for a in controls[p])
+                context=(f"{kind} {name}, {len(paths)} of {total} source files. "
                     "Integrate cross-child calls, data/control flow and responsibilities in a short paragraph. "
                     "Do not repeat the child-by-child summaries or invent file names/line ranges. "
-                    "Distinguish unknown relationships; do not imply unlearned files were examined",
-                    limit=3000-len(prefix))
+                    "Distinguish unknown relationships; do not imply unlearned files were examined")
+                summary=summarize_unit(calls,budget,items,context=context,limit=3000-len(prefix))
+                flagged=ambiguous_control_targets(summary,anchors)
+                if flagged:
+                    facts=[a.syntax for a in anchors if set(a.targets)&set(flagged)][:2]
+                    summary=summarize_unit(calls,budget,items,
+                        context=context+". Previous response replaced an explicit branch with vague uncertainty. "
+                        "Retain source conditional assignment(s): "+"; ".join(facts),
+                        limit=3000-len(prefix))
+                    if ambiguous_control_targets(summary,anchors):
+                        raise ValueError("Aggregate has unsupported control uncertainty")
+                summary=add_source_controls(summary,anchors,3000-len(prefix))
             summary=prefix+summary
             if len(summary)>3000:
                 raise ValueError("Aggregate exceeds summary storage limit")

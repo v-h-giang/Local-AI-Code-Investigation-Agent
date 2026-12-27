@@ -24,6 +24,7 @@ from source_versions import _decode
 from knowledge_semantics import SemanticCalls, summarize_unit, stage_segment, SCHEMA
 from local_workflow import digest
 from semantic_hierarchy import summarize_file
+from source_control_anchors import python_control_anchors, within, ambiguous_control_targets, add_source_controls
 
 
 def _safe_id(text: str) -> str:
@@ -178,7 +179,11 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
     incomplete=[]
     file_hashes={path:hashlib.sha256(store.read_raw(snapshot_id,path)).hexdigest() for path in files}
 
-    def try_llm(items, context, fallback, stage="segment", *, children_complete=True, scope="", doc_only=()):
+    controls_by_file={path:python_control_anchors(path,_decode(store.read_raw(snapshot_id,path)))
+                      for path in files} if require_complete else {}
+
+    def try_llm(items, context, fallback, stage="segment", *, children_complete=True, scope="",
+                doc_only=(), controls=()):
         if semantic is None:
             return fallback,"T1"
         if not children_complete:
@@ -194,17 +199,30 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
             # behavior claims. Bound the hint to avoid an unbounded prompt.
             names=tuple(name for name in doc_only if len(name)<=80)[:12]
             guarded=context
-            for attempt in range(2 if names else 1):
+            for attempt in range(2 if names or controls else 1):
                 rendered=summarize_unit(semantic,context_budget,items,context=guarded,
                                         limit=summary_chars,source_lines=stage=="segment",
                                         allow_fragments=require_complete)
-                if not any(re.search(r"\b"+re.escape(name)+r"\b",rendered) for name in names):
+                docs_bad=any(re.search(r"\b"+re.escape(name)+r"\b",rendered) for name in names)
+                control_bad=ambiguous_control_targets(rendered, controls)
+                if not docs_bad and not control_bad:
                     break
-                guarded = (context + ". Implementation overview only; docs-only names (omit from summary): "
-                           + ", ".join(names) + ". Short clauses, no repeated paths, target 80 tokens. "
-                           "Previous response used a docs-only name. Do not repeat any listed name")
+                guarded=context
+                if docs_bad:
+                    guarded += (". Implementation overview only; docs-only names (omit from summary): "
+                                + ", ".join(names) + ". Short clauses, no repeated paths, target 80 tokens. "
+                                "Previous response used a docs-only name. Do not repeat any listed name")
+                if control_bad:
+                    # This is a conservative cue, not a semantic judge.
+                    # The known conditional assignment comes from the source
+                    # scope rather than inventing a condition from child prose.
+                    facts=[a.syntax for a in controls if set(a.targets)&set(control_bad)][:2]
+                    guarded += (". Previous response replaced an explicit branch with vague uncertainty. "
+                                "Retain the source conditional assignment(s): " + "; ".join(facts)
+                                + ". Use short clauses; do not speculate about branch logic.")
             else:
-                raise ValueError("Summary repeats documentation-only identifiers as implementation")
+                raise ValueError("Summary has unsupported control uncertainty" if control_bad else
+                                 "Summary repeats documentation-only identifiers as implementation")
             counter["llm_summaries"]+=1
             return rendered,"T3"
         except (ValueError,TypeError,RuntimeError) as exc:
@@ -218,8 +236,9 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         parts=partitioned[path]
         doc_only=(documentation_only_identifiers(path,_decode(store.read_raw(snapshot_id,path)))
                   if require_complete else ())
-        def file_summarize(items, context, fallback, stage="segment", **kwargs):
-            return try_llm(items,context,fallback,stage,doc_only=doc_only,**kwargs)
+        def file_summarize(items, context, fallback, stage="segment", line_range=None, **kwargs):
+            controls=within(controls_by_file.get(path,()),*line_range) if line_range else ()
+            return try_llm(items,context,fallback,stage,doc_only=doc_only,controls=controls,**kwargs)
         rendered=[]
         for part in parts:
             title=f"{path}:{part.start_line}-{part.end_line}"
@@ -237,7 +256,8 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
             evidence=[{"path":path,"start_line":part.start_line,"end_line":part.end_line}]
             summary,tier=file_summarize(part.numbered_text.split("\n"),title,
                                   deterministic[:summary_chars],"segment",
-                                  scope=digest(part.numbered_text))
+                                  scope=digest(part.numbered_text),
+                                  line_range=(part.start_line,part.end_line))
             if require_complete and model_identity and tier=="T3":
                 stage_segment(store.db_path,snapshot_id,revision,path,
                               part.start_line,part.end_line,summary)
@@ -291,7 +311,8 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
             module_summaries[module],module_tiers[module]=try_llm(
                 module_items,"module "+module+(" (selected files only)" if partial else ""),fallback,"module",
                 children_complete=bool(selected) and all(file_tiers[p]=="T3" for p in selected),
-                scope=digest([(p,file_hashes[p]) for p in selected]))
+                scope=digest([(p,file_hashes[p]) for p in selected]),
+                controls=tuple(a for p in selected for a in controls_by_file.get(p,())))
         module_evidence[module]=[
             {"path":path,"start_line":1,"end_line":
              len(physical_lines(_decode(store.read_raw(snapshot_id,path))))}
@@ -308,7 +329,8 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
         root_summary,root_tier=try_llm(
             root_items,"repository"+(" (selected files only)" if partial else ""),root_fallback,"project",
             children_complete=bool(modules) and all(module_tiers[m]=="T3" for m in modules),
-            scope=digest(sorted(file_hashes.items())))
+            scope=digest(sorted(file_hashes.items())),
+            controls=tuple(a for p in files for a in controls_by_file.get(p,())))
     if partial and semantic is not None:
         # A scoped module/project summary must never be advertised as a
         # summary of files that were not processed.
@@ -428,6 +450,24 @@ def build_snapshot_tree(repo: Repo, snapshot_id: int, *,
                           "summary":summary,"parent_id":parent_id,"path":path,
                           "start_line":part.start_line,"end_line":part.end_line,
                           "evidence":refs})
+    if require_complete:
+        # Keep the deterministic anchors outside model input/recursive prose
+        # reduction: they cannot be erased, fabricated or repeatedly copied
+        # by a parent. Coordinates always come from its own source scope.
+        try:
+            for spec in specs:
+                controls=tuple(a for ev in spec["evidence"]
+                               for a in within(controls_by_file.get(ev["path"],()),
+                                               ev["start_line"],ev["end_line"]))
+                spec["summary"]=add_source_controls(spec["summary"],controls,summary_chars)
+        except ValueError as exc:
+            incomplete.append({"stage":"control-anchors","unit":spec["node_kind"],"reason":str(exc)})
+            coverage["semantic_complete"]=False
+            return {"snapshot_id":snapshot_id,"revision":revision,"source_files":len(files),
+                    "source_segments":sum(len(x) for x in partitioned.values()),"nodes_total":0,
+                    "source_coverage":"partial-selected-files" if partial else "full-within-snapshot",
+                    "total_snapshot_files":len(all_files),"summary_mode":"semantic-construction-incomplete",
+                    **coverage,**counter}
     if len(specs)>max_nodes:
         raise ValueError("Tree exceeds max_nodes after reduction; no tree was published")
     # All parents are inserted before children; replay reuses identical nodes.
