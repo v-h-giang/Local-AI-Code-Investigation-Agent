@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 import hashlib
+import io
 import json
 from pathlib import Path
 import platform
@@ -71,6 +72,7 @@ class TraceModel(Ollama):
             "batch":self.batch,"low_memory":self.low_memory})
         print(time.strftime("%H:%M:%S"),self.case,seq,messages[-1]["content"].splitlines()[0][:135],flush=True)
         original=request.urlopen
+        metrics={}
         def open_req(req,*a,**k):
             if isinstance(req,request.Request) and req.full_url==self.host+"/api/chat":
                 data=json.loads(req.data)
@@ -78,11 +80,19 @@ class TraceModel(Ollama):
                 if self.low_memory:
                     data["options"].update(use_mmap=True,draft_num_predict=0)
                 req.data=json.dumps(data,ensure_ascii=False).encode()
+                with original(req,*a,**k) as response:
+                    raw=response.read()
+                obj=json.loads(raw)
+                for key in ("prompt_eval_count","eval_count","total_duration","load_duration",
+                            "prompt_eval_duration","eval_duration"):
+                    if type(obj.get(key)) is int:
+                        metrics[key]=obj[key]
+                return io.BytesIO(raw)
             return original(req,*a,**k)
         try:
             with patch("agent_core.request.urlopen",side_effect=open_req):
                 resp=super().call(messages,**kwargs)
-            emit(self.out/"calls.jsonl",{"event":"result","case":self.case,"call":seq,"seconds":time.monotonic()-start,"response":resp})
+            emit(self.out/"calls.jsonl",{"event":"result","case":self.case,"call":seq,"seconds":time.monotonic()-start,"response":resp,"ollama_metrics":metrics})
             return resp
         except Exception as e:
             emit(self.out/"calls.jsonl",{"event":"error","case":self.case,"call":seq,"seconds":time.monotonic()-start,"error":str(e)})
@@ -161,8 +171,10 @@ def main():
     p.add_argument("--batch",type=int,choices=[64,128,256,512],default=64)
     p.add_argument("--low-memory",action="store_true",help="Enable mmap and disable draft acceleration; same digest")
     p.add_argument("--rounds",type=int,choices=range(1,6),default=5)
-    p.add_argument("--cases",nargs="+",choices=["multi","sql","worker"],default=["multi","sql","worker"])
+    p.add_argument("--cases",nargs="+",choices=["multi","sql","worker","reasoning"],default=["multi","sql","worker"])
     p.add_argument("--agent-commit",default=None);a=p.parse_args()
+    if "reasoning" in a.cases and a.cases!=["reasoning"]:
+        p.error("T10 reasoning must run separately from T07 cases")
     out=a.out.resolve();out.mkdir(parents=True,exist_ok=True)
     if (out/"summary.json").exists():p.error("Use a new output dir")
     llm=TraceModel(out,a.batch,a.low_memory)
@@ -180,6 +192,10 @@ def main():
             with request.urlopen(llm.host+"/api/"+api,timeout=10) as f:atomic_json(out/("ollama-"+api+".json"),json.load(f))
         raw=a.worker_source.read_bytes()
         if sha(raw)!=WORKER_HASH:raise RuntimeError("Pinned Microsoft source hash mismatch")
+        if "reasoning" in a.cases:
+            from scripts.t07.reasoning import run_reasoning
+            report=run_reasoning(out,llm,raw,a.rounds)
+            summary["cases"]["reasoning"]=report["structural_pass"];save()
         if "multi" in a.cases:
             root=out/"fixtures"/"multi";db=out/"multi.sqlite";paths=sorted(MULTI_SOURCE);write_sources(root,MULTI_SOURCE)
             A,tree=learn_case(out,"A",root,db,paths,llm,a.rounds)

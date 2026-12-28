@@ -116,10 +116,24 @@ def render_units(units):
                        for path,lines in blocks.items())
 
 
-def _message(llm, system, prompt, output):
-    return str(llm.call([{"role":"system","content":system},
+def _message(llm, system, prompt, output, on_retry=None):
+    def call(instruction):
+        return llm.call([{"role":"system","content":instruction},
                          {"role":"user","content":prompt}],
-                        tools=False,num_predict=output).get("content") or "").strip()
+                        tools=False,num_predict=output)
+    response=call(system)
+    if response.get("_done_reason")=="length":
+        # A cut answer is not a complete observation. One bounded concise
+        # retry uses the same raw source and existing call/context budget.
+        compact=system+" Use short factual clauses; finish within the output limit."
+        if not fits(llm,compact,prompt,output):
+            return ""
+        if on_retry is not None:
+            on_retry()
+        response=call(compact)
+    if response.get("_done_reason")=="length":
+        return ""
+    return str(response.get("content") or "").strip()
 
 
 def _aggregate_context(question, hints, visible_paths, llm, system, prompt, output):
@@ -192,6 +206,10 @@ def reduce_findings(llm, question, findings, *, output=340, aggregate_hints=(), 
     def prompt(group):
         return required+"\n\n".join(row["text"] for row in group)
 
+    def count_retry():
+        nonlocal calls
+        calls+=1
+
     def invoke(group, reserve, stage, instruction):
         nonlocal overflow,exhausted,calls
         ids=[i for row in group for i in row["batch_ids"]]
@@ -210,14 +228,14 @@ def reduce_findings(llm, question, findings, *, output=340, aggregate_hints=(), 
         try:
             calls+=1
             try:
-                answer=_message(llm,instruction,candidate,reserve)
+                answer=_message(llm,instruction,candidate,reserve,on_retry=count_retry)
             except RuntimeError as exc:
                 if not used or not is_context_overflow(exc):
                     raise
                 overflow+=1
                 calls+=1
                 used=[]
-                answer=_message(llm,instruction,base_prompt,reserve)
+                answer=_message(llm,instruction,base_prompt,reserve,on_retry=count_retry)
         except CallBudgetExceeded:
             exhausted=True
             entry["status"]="budget-exhausted"

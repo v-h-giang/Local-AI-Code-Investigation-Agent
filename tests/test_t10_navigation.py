@@ -1,0 +1,99 @@
+"""Regression for navigation of learned dependencies and bounded reasoning."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from codebase import Repo
+from context_inference import synthesize
+from knowledge_investigation import semantic_anchor_windows,knowledge_navigation
+from knowledge_cli import learn_files
+from repository_knowledge_tree import RepositoryKnowledgeTree
+
+class Model:
+    model="fixture"
+    num_ctx=2048
+    calls_used=0
+    def call(self,messages,**kwargs):
+        self.calls_used+=1
+        text=messages[-1]["content"]
+        if "workflow.py" in text and "Child" in text:
+            content="run_specialists computes a total by calling specialists and combine."
+        elif "combine.py" in text:
+            content="combine returns sum(results)."
+        elif "specialists.py" in text:
+            content="specialists returns len(request) + 3."
+        else:
+            content="run_specialists calls specialists and combine."
+        return {"content":content,"_done_reason":"stop"}
+
+class T10NavigationTests(unittest.TestCase):
+    def test_path_mentions_do_not_turn_blank_lines_into_anchors(self):
+        path="long/worker.py"
+        lines=["credential = None","","","while True:","    pause()"]
+        nodes=[{"path":path,"start_line":2,"end_line":3,"summary":f"No code present at {path}:2-3"},
+               {"path":path,"start_line":1,"end_line":1,"summary":f"{path}:1 credential is selected"},
+               {"path":path,"start_line":4,"end_line":5,"summary":f"{path}:4 while True keeps process alive"}]
+        hits=semantic_anchor_windows(path,lines,nodes,{"worker","credential","process"})
+        self.assertEqual({(w["start_line"],w["end_line"]) for w in hits},{(1,1),(4,5)})
+
+    def test_short_integrated_dependency_retrieved_without_literal_query_terms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/"src";root.mkdir()
+            (root/"workflow.py").write_text("def run_specialists(request):\n    return combine(specialists(request))\n")
+            (root/"specialists.py").write_text("def specialists(request):\n    return len(request)+3\n")
+            (root/"combine.py").write_text("def combine(results):\n    return sum(results)\n")
+            model=Model();tree=RepositoryKnowledgeTree(Repo(root),root.parent/"db.sqlite");sid=tree.store.capture()
+            with patch("knowledge_semantics.model_identity",return_value="fixture@digest"):
+                report=learn_files(tree,sid,["workflow.py","specialists.py","combine.py"],model)
+                self.assertTrue(report["complete"],report)
+                # Force a genuine integrated project hit; test bounded child
+                # traversal independently of FTS ranking variations.
+                node=report["rounds"][-1]["aggregation"]["project"]
+                with patch.object(RepositoryKnowledgeTree,"search_nodes",return_value=[node]),patch("knowledge_investigation.search_staged_paths",return_value=[]):
+                    before=model.calls_used
+                    nav=knowledge_navigation(Repo(root),"run_specialists total",snapshot_id=sid,version_db=tree.path,
+                        candidate_paths=["workflow.py"],semantic_llm=model,semantic_max_calls=0)
+            self.assertEqual(model.calls_used,before)
+            self.assertEqual(set(w["path"] for w in nav["windows"]),{"workflow.py","specialists.py","combine.py"})
+            self.assertTrue(any(w["origin"]=="integrated-dependency" for w in nav["windows"]))
+            self.assertLessEqual(len(nav["windows"]),9)
+
+    def test_truncated_source_answer_not_marked_complete(self):
+        model=Model()
+        with patch.object(model,"call",return_value={"content":"partial a.py:1","_done_reason":"length"}) as call:
+            r=synthesize(model,"what happens?","Use code", [("a.py",1,"1 | x=1")])
+        self.assertTrue(r["partial"])
+        self.assertEqual(r["visible_refs"],[])
+        self.assertEqual(call.call_count,2)
+
+    def test_concise_retry_keeps_same_raw_source(self):
+        model=Model()
+        with patch.object(model,"call",side_effect=[{"content":"cut","_done_reason":"length"},{"content":"Assigns x a.py:1.","_done_reason":"stop"}]) as call:
+            r=synthesize(model,"what happens?","Use code", [("a.py",1,"1 | x=1")])
+        self.assertFalse(r["partial"])
+        self.assertEqual(r["visible_refs"],["a.py:1"])
+        self.assertEqual(call.call_args_list[0].args[0][-1],call.call_args_list[1].args[0][-1])
+        self.assertEqual(call.call_args_list[0].kwargs["num_predict"],call.call_args_list[1].kwargs["num_predict"])
+
+class T10HarnessTests(unittest.TestCase):
+    def test_range_citations_expanded_and_invalid_kept(self):
+        from scripts.t07.reasoning import expanded_refs
+        self.assertEqual(expanded_refs("See a.py:2-4 and b.py:9-1."),
+                         {"a.py:2","a.py:3","a.py:4","b.py:9-1"})
+
+    def test_real_api_metrics_retained_and_missing_not_estimated(self):
+        import json,io
+        from scripts.t07.accept import TraceModel,emit
+        from scripts.t07.reasoning import trace_usage
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp);model=TraceModel(p,64,True);model.case="A1:raw"
+            payload={"message":{"role":"assistant","content":"a.py:1"},"done_reason":"stop",
+                     "prompt_eval_count":123,"eval_count":9}
+            with patch("agent_core.request.urlopen",return_value=io.BytesIO(json.dumps(payload).encode())):
+                self.assertEqual(model.call([{"role":"user","content":"question"}],tools=False)["content"],"a.py:1")
+            self.assertEqual(trace_usage(p/"calls.jsonl",model.case)["prompt_eval_count"],123)
+            self.assertEqual(trace_usage(p/"calls.jsonl",model.case)["eval_count"],9)
+            emit(p/"calls.jsonl",{"event":"start","case":model.case,"call":2})
+            self.assertIsNone(trace_usage(p/"calls.jsonl",model.case)["prompt_eval_count"])
+
+if __name__=="__main__":unittest.main()

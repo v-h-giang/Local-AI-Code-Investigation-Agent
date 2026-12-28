@@ -13,7 +13,7 @@ import hashlib
 import re
 import sqlite3
 
-from language_registry import physical_lines
+from language_registry import physical_lines, SOURCE_EXTENSIONS
 from codebase import Repo
 from repository_knowledge_tree import RepositoryKnowledgeTree
 from source_versions import _decode
@@ -27,7 +27,22 @@ STOP={"what","where","when","which","does","how","with","from","that","this",
 
 def _words(text):
     text=re.sub(r"([a-z0-9])([A-Z])",r"\1 \2",str(text))
-    return set(re.findall(r"[^\W_]+",text.casefold()))-STOP
+    terms=set(re.findall(r"[^\W_]+",text.casefold()))-STOP
+    # Keep exact identifiers and add conservative plural variants for common
+    # code vocabulary (not a general stemmer).
+    terms.update(t[:-1] for t in tuple(terms) if t in
+                 {"credentials","agents","tasks","sessions","responses","results","workers","loops"})
+    return terms
+
+
+def _summary_words(text):
+    # Paths and coordinates are provenance, not natural-language facts.
+    # Otherwise a question mentioning "worker" can rank a blank segment
+    # solely because its summary repeats the long worker.py path.
+    text=re.sub(r"[\w./\\-]+\.[A-Za-z0-9]+(?::\d+(?:-\d+)?)?",
+                lambda m: " " if ":" in m.group(0) or
+                Path(m.group(0)).suffix.lower() in SOURCE_EXTENSIONS else m.group(0), str(text))
+    return _words(text)
 
 
 def _file_roots(tree, sid, paths):
@@ -74,13 +89,19 @@ def _rank_file(tree, root, lines, terms, semantic_segments=()):
         if type(lo) is not int or type(hi) is not int:
             continue
         lo=max(1,lo);hi=min(len(lines),hi)
-        summary_hits=len(terms & _words(node.get("summary","")))
+        summary_hits=len(terms & _summary_words(node.get("summary","")))
         # Inherited function-group summaries are hints for descendant segments.
         parent=by_id.get(node.get('parent_id'))
         if parent and parent["node_kind"]!="file":
-            summary_hits+=len(terms & _words(parent.get("summary","")))
-        for start in range(lo,hi+1,36):
+            summary_hits+=len(terms & _summary_words(parent.get("summary","")))
+        starts=set(range(lo,hi+1,36))
+        # A short non-overlapping tail avoids losing final return/dict lines
+        # when the ordinary overlapping window is suppressed by P1.5.
+        starts.update(range(lo+48,hi+1,48))
+        for start in sorted(starts):
             end=min(hi,start+47)
+            if not any(line.strip() for line in lines[start-1:end]):
+                continue
             matched=[(len(terms & _words(lines[n-1])),n) for n in range(start,end+1)]
             raw_hits=len(terms & _words("\n".join(lines[start-1:end])))
             best=max((v for v,_ in matched),default=0)
@@ -90,8 +111,6 @@ def _rank_file(tree, root, lines, terms, semantic_segments=()):
                            {"path":root["path"],"start_line":start,"end_line":end,
                             "origin":"hierarchical-segment",
                             "node_id":node["node_id"]}))
-            if end==hi:
-                break
     ranked.sort(key=lambda pair:(-pair[0],pair[1]["start_line"],pair[1]["end_line"]))
     return [x for _,x in ranked],len(segments)
 
@@ -104,7 +123,7 @@ def semantic_anchor_windows(path, lines, nodes, terms):
     suppress the original hierarchy and raw-source retrieval.
     """
     ranked=[]
-    seen=set()
+    best={}
     exact=re.compile(r"(?<![\w./\\-])"+re.escape(path)+r":(\d+)(?!\d)")
     local=re.compile(r"(?i)\b(?:line|lines|L)\s*(\d+)\b")
     for node in nodes:
@@ -114,7 +133,7 @@ def semantic_anchor_windows(path, lines, nodes, terms):
         if node.get("path")!=path:
             continue
         for statement in re.split(r"[\n;]+|(?<=[.!?])\s+",str(node.get("summary") or "")):
-            overlap=len(terms & _words(statement))
+            overlap=len(terms & _summary_words(statement))
             if not overlap:
                 continue
             numbers=[int(m.group(1)) for m in exact.finditer(statement)]
@@ -127,11 +146,12 @@ def semantic_anchor_windows(path, lines, nodes, terms):
                     continue
                 start=max(lo,number-16)
                 end=min(hi,start+47)
-                if (start,end) in seen:
+                if not any(line.strip() for line in lines[start-1:end]):
                     continue
-                seen.add((start,end))
-                ranked.append((-overlap,hi-lo,start,end))
-    ranked.sort()
+                score=(-overlap,hi-lo,start,end)
+                if (start,end) not in best or score<best[(start,end)]:
+                    best[(start,end)]=score
+    ranked=sorted(best.values())
     return [{"path":path,"start_line":start,"end_line":end,
              "origin":"hierarchical-semantic-anchor"}
             for _,_,start,end in ranked]
@@ -294,13 +314,27 @@ def knowledge_navigation(repo: Repo, question: str, *,
     # Global high-level matches can discover additional file scopes; do not
     # displace the original candidate ranking or expand the whole project.
     extra=[]
+    integrated_dependencies=[]
     for node in matches:
         if node.get("path"):
             extra.append(node["path"])
         elif node["node_kind"] in ("project","module"):
-            for child in _descendants(tree,node):
-                if child["node_kind"]=="file" and terms & _words(child["summary"]):
+            children=[child for child in _descendants(tree,node)
+                      if child["node_kind"]=="file" and child.get("path")]
+            for child in children:
+                if terms & _summary_words(child["summary"]):
                     extra.append(child["path"])
+            # A small, published integrated scope may connect facts across
+            # files with different vocabulary (e.g. combine -> sum/max).
+            # Keep direct lexical leads first; use only the existing four
+            # global slots; never expand a large aggregate wholesale.
+            scope={child["path"] for child in children
+                   if child["snapshot_id"]==sid and child["trust_tier"]=="T3"
+                   and child["status"]=="source_bound"}
+            if (node["node_id"].startswith("aggregate:") and node["trust_tier"]=="T3"
+                    and node["status"]=="source_bound" and terms & _summary_words(node["summary"])
+                    and 2<=len(scope)<=4):
+                integrated_dependencies.extend(sorted(scope))
     # Keep the four potential global-tree leads that existed with the old
     # eight-file scope, even when four planner-derived files are also present.
     # Existing T1/T3 tree matches and completed leaves of unfinished files
@@ -363,7 +397,8 @@ def knowledge_navigation(repo: Repo, question: str, *,
             interleaved.append(combined[i])
         if i<len(historical):
             interleaved.append(historical[i])
-    global_leads=list(dict.fromkeys(interleaved))[:4]
+    global_leads=list(dict.fromkeys(interleaved+
+                 [p for p in integrated_dependencies if p not in paths]))[:4]
     paths+=global_leads
     # Reuse existing immutable revisions. For a new candidate file, build
     # full-line T1 structure now, without pretending a T1 node is AI summary.
@@ -472,6 +507,12 @@ def knowledge_navigation(repo: Repo, question: str, *,
                                 break
                     if len(history_windows)>=per_file:
                         break
+            # When a short dependency was reached via an integrated scope,
+            # its implementation may have no literal question terms. Read it
+            # in one existing window rather than dropping the dependency.
+            if not anchors and not ranked and (path in integrated_dependencies or path in preferred) and 0<len(lines)<=48 and any(l.strip() for l in lines):
+                ranked=[{"path":path,"start_line":1,"end_line":len(lines),
+                         "origin":"integrated-dependency" if path in integrated_dependencies else "learned-short-source"}]
             scoped=distinct_windows(anchors,history_windows+ranked,per_file=per_file,max_windows=per_file)
             scored.extend(scoped)
             scanned[path]={"lines":len(lines),"segments_scanned":count,

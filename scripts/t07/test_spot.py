@@ -76,6 +76,18 @@ class Tests(unittest.TestCase):
             result=s.inspect_final(root,["worker"])
             self.assertTrue(result["structural_pass"]);self.assertEqual(result["semantic_review"],"pending")
 
+    def test_reasoning_archive_requires_five_case_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            write_archive(root,summary={"status":"awaiting_semantic_review","structural_pass":True,"requested":["reasoning"],"cases":{"reasoning":True}})
+            self.assertFalse(s.inspect_final(root,["reasoning"])["structural_pass"])
+            with ZipFile(root/"final.zip","a") as z:
+                z.writestr("acceptance/reasoning.json",json.dumps({
+                    "structural_pass":True,"checks":{"all":True},
+                    "questions":[{"id":q,"structural_pass":True} for q in ("A1","A2","B1","W1","W2")]}))
+            self.assertTrue(s.inspect_final(root,["reasoning"])["structural_pass"])
+            self.assertFalse(s.inspect_final(root,["worker"])["structural_pass"])
+
     def test_user_data(self):
         u=s.user_data({"minutes":120,"input_sha256":"a"*64},"https://example.invalid?a=b&c=d","https://example.invalid/log")
         self.assertIn("shutdown -P +120",u);self.assertIn("systemctl poweroff",u);self.assertIn("trap finish EXIT",u)

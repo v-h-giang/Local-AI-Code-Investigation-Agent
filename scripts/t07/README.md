@@ -1,7 +1,8 @@
-# Nghiệm thu T07 bằng Nemotron thật
+# Nghiệm thu T07 và T10 bằng Nemotron thật
 
 - [Mục tiêu](#mục-tiêu)
 - [AWS Spot trên Windows](#aws-spot-trên-windows)
+- [T10 — suy luận và đối chứng](#t10--suy-luận-và-đối-chứng)
 - [Debian hiện có](#debian-hiện-có)
 - [Kết quả và khôi phục](#kết-quả-và-khôi-phục)
 - [Chi phí và quyền IAM](#chi-phí-và-quyền-iam)
@@ -47,11 +48,38 @@ test sẽ chậm hơn. Chỉ Spot one-time, không
 On-Demand fallback. Chọn quote rẻ trong cap, thử tối đa bốn tổ hợp.
 Không copy .git, .env, AWS keys, file untracked hay các dữ liệu benchmark
 không cần thiết. Dùng archive mã runtime ở Git HEAD, fixture Microsoft
-pinned và hai script test. Không SSH, không mở inbound, không tạo IAM role.
+pinned và các script test từ cùng commit HEAD. Không SSH, không mở inbound, không tạo IAM role.
 EC2 chạy Amazon Linux 2023 x86_64, cài Ollama v0.40.26 và CPU model.
 Bật mmap, tắt draft accelerator, giữ nguyên digest model.
 Worker luôn tạo HOME riêng có quyền ghi tại `/opt/t07-run/runtime/home`
 và truyền cho Ollama serve, pull và harness, kể cả khi cloud-init không có HOME.
+
+## T10 — suy luận và đối chứng
+
+Sau khi T07 được nghiệm thu, chạy riêng T10 (không chạy lại SQL/T07 đầy đủ):
+
+```powershell
+git switch feature/repository-knowledge-versioning
+git pull --ff-only origin feature/repository-knowledge-versioning
+py -3 scripts/t07/run_spot.py --profile GjngLaton --region ap-northeast-1 --max-price 0.25 --max-minutes 120 --cases reasoning --out t10_aws_results --launch
+```
+
+Xây cây A, B và worker từ source pinned. Năm câu hỏi A1/A2/B1/W1/W2,
+hai arm mỗi câu: source-only và source + T3 trên **cùng source windows**;
+đảo thứ tự arm với một số câu; cache suy luận tắt, mỗi arm tối đa 80 call,
+context 2048. T3 xây trước tối đa 16 call/vòng (5 vòng opt-in);
+warm navigation 0 lượt xây mới. Không cung cấp đáp án hay gold spans cho model.
+A/B chỉ seed workflow.py, kiểm tra tìm được hai dependency từ cây.
+Đối chiếu kết quả A bằng 15, B bằng 8 cho request dài 4; worker kiểm
+điều kiện credential/loop và orchestration.
+`acceptance/reasoning.json`, source/SQLite và `calls.jsonl` chứa
+câu trả lời cả hai arm, refs, hint IDs, phạm vi source, calls, số token
+Ollama báo (null nếu không có) và thời gian; cần chấm ngữ nghĩa độc lập.
+Đây là ablation của context T3, không phải baseline retrieval Dense/Hybrid
+hay full20. Không giả định T3 làm giảm số call/token: hint có thể tăng
+input và một bước tổng hợp. Việc có warm reuse không xác nhận answer correctness.
+Script tái dùng cơ chế checkpoint/terminate của T07; thư mục output tùy chọn
+vẫn có thư mục con tên t07-* để tương thích với recovery hiện có.
 
 ## Debian hiện có
 
@@ -61,6 +89,8 @@ và truyền cho Ollama serve, pull và harness, kể cả khi cloud-init không
 curl -fL https://raw.githubusercontent.com/microsoft/agent-framework/47fa59f8e9d7b91e382834b42ecff45e22e2d890/python/samples/04-hosting/durabletask/05_multi_agent_orchestration_concurrency/worker.py -o /tmp/t07-worker.py
 python3 scripts/t07/accept.py --out "benchmark/results/t07_$(date +%Y%m%d_%H%M%S)" --worker-source /tmp/t07-worker.py --batch 64 --low-memory
 ```
+
+Đối với T10, thêm `--cases reasoning` và dùng thư mục output mới.
 
 Ollama cũ có thể không hỗ trợ tùy chọn runtime mới. Không cần cài SDK
 Microsoft/Azure vì chỉ phân tích mã nguồn pinned.

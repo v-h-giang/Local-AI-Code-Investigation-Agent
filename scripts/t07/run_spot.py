@@ -75,15 +75,21 @@ def build_bundle(repo,worker_path):
     else:
         with request.urlopen(f"https://raw.githubusercontent.com/microsoft/agent-framework/{MS}/{WORKER}",timeout=45) as f:worker=f.read(500000)
     if hashlib.sha256(worker).hexdigest()!=WORKER_HASH:raise RuntimeError("Pinned Microsoft fixture hash mismatch")
-    out=io.BytesIO();here=Path(__file__).resolve().parent
-    prov=dict(commit=commit,ms_commit=MS,worker_sha256=WORKER_HASH,harness={n:hashlib.sha256((here/n).read_bytes()).hexdigest() for n in ("accept.py","cloud.py")})
+    out=io.BytesIO()
+    harness=("accept.py","cloud.py","reasoning.py")
+    # Package scripts from the committed revision as well as app modules.
+    # Avoid silently testing a mixed revision after a local edit.
+    with ZipFile(io.BytesIO(tracked)) as source:
+        scripts={n:source.read("app/scripts/t07/"+n) for n in harness}
+    prov=dict(commit=commit,ms_commit=MS,worker_sha256=WORKER_HASH,
+              harness={n:hashlib.sha256(b).hexdigest() for n,b in scripts.items()})
     with ZipFile(io.BytesIO(tracked)) as src,ZipFile(out,"w",ZIP_DEFLATED) as z:
         for x in src.infolist():
             path=Path(x.filename)
             if x.is_dir() or (x.external_attr>>16)&0o170000==0o120000:continue
             if (len(path.parts)==2 and path.suffix in (".py",".json") and not path.name.startswith(".")) or x.filename=="app/scripts/semantic_knowledge_probe.py":
                 z.writestr(x.filename,src.read(x))
-        for name in ("accept.py","cloud.py"):z.writestr("app/scripts/t07/"+name,(here/name).read_bytes())
+        for name,data in scripts.items():z.writestr("app/scripts/t07/"+name,data)
         z.writestr("worker.py",worker);z.writestr("input-provenance.json",json.dumps(prov,indent=2))
     return commit,out.getvalue(),prov
 
@@ -183,13 +189,22 @@ def inspect_final(root,requested=None):
                 result["status"]="test_failed_or_interrupted";return result
             summary=json.loads(z.read("acceptance/summary.json"))
             names=summary.get("requested")
-            if not isinstance(names,list) or not names or any(n not in ("multi","sql","worker") for n in names):
+            if not isinstance(names,list) or not names or any(n not in ("multi","sql","worker","reasoning") for n in names):
                 raise ValueError("Invalid requested cases")
             if requested is not None and set(names)!=set(requested):raise ValueError("Requested cases do not match launch")
             expected=({"A","B"} if "multi" in names else set())|({n for n in names if n!="multi"})
             cases=summary.get("cases")
             if summary.get("status")!="awaiting_semantic_review" or summary.get("structural_pass") is not True or not isinstance(cases,dict) or set(cases)!=expected or any(v is not True for v in cases.values()):
                 raise ValueError("Acceptance summary does not prove all requested structural checks passed")
+            if "reasoning" in names:
+                if names!=["reasoning"]:raise ValueError("T10 must run separately")
+                probe=json.loads(z.read("acceptance/reasoning.json"))
+                rows=probe.get("questions",[])
+                if (probe.get("structural_pass") is not True or
+                        [r.get("id") for r in rows]!=["A1","A2","B1","W1","W2"] or
+                        any(r.get("structural_pass") is not True for r in rows) or
+                        not probe.get("checks") or any(v is not True for v in probe["checks"].values())):
+                    raise ValueError("T10 reasoning evidence missing or incomplete")
             result.update(structural_pass=True,semantic_review="pending",status="awaiting_semantic_review",cases=cases)
     except (OSError,ValueError,KeyError,TypeError,AttributeError,BadZipFile) as e:
         result["error"]=str(e)[:180]
@@ -321,9 +336,10 @@ def main():
     p.add_argument("--max-price",type=float,default=.25);p.add_argument("--max-minutes",type=int,default=120)
     p.add_argument("--min-vcpus",type=int,choices=[4,8],default=8,help="4 allows cheaper 16 GiB m-family xlarge Spot when quota is limited")
     p.add_argument("--batch",choices=[64,128,256,512],type=int,default=128)
-    p.add_argument("--cases",nargs="+",choices=["multi","sql","worker"],default=["multi","sql","worker"])
+    p.add_argument("--cases",nargs="+",choices=["multi","sql","worker","reasoning"],default=["multi","sql","worker"])
     p.add_argument("--launch",action="store_true");p.add_argument("--recover",type=Path);p.add_argument("--abort",action="store_true");a=p.parse_args()
     if not 10<=a.max_minutes<=360 or not 0<a.max_price<=2:p.error("Use 10..360 min and price >0 <=2 USD/hour")
+    if "reasoning" in a.cases and a.cases!=["reasoning"]:p.error("T10 reasoning must run separately")
     if a.recover:return recover(a)
     if a.abort:p.error("--abort requires --recover")
     return launch(a,*clients(a.profile,a.region))
