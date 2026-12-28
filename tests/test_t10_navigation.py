@@ -58,6 +58,49 @@ class T10NavigationTests(unittest.TestCase):
             self.assertTrue(any(w["origin"]=="integrated-dependency" for w in nav["windows"]))
             self.assertLessEqual(len(nav["windows"]),9)
 
+    def test_small_aggregate_survives_top_fts_miss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/"src";root.mkdir()
+            (root/"workflow.py").write_text("def run_specialists(request):\n    return combine(specialists(request))\n")
+            (root/"specialists.py").write_text("def specialists(request):\n    return len(request)+3\n")
+            (root/"combine.py").write_text("def combine(results):\n    return sum(results)\n")
+            model=Model();tree=RepositoryKnowledgeTree(Repo(root),root.parent/"db.sqlite");sid=tree.store.capture()
+            with patch("knowledge_semantics.model_identity",return_value="fixture@digest"):
+                report=learn_files(tree,sid,["workflow.py","specialists.py","combine.py"],model)
+                self.assertTrue(report["complete"])
+                # The project and combine file are absent from top FTS hits.
+                with patch.object(RepositoryKnowledgeTree,"search_nodes",return_value=[]),patch("knowledge_investigation.search_staged_paths",return_value=[]):
+                    before=model.calls_used
+                    nav=knowledge_navigation(Repo(root),"run_specialists total",snapshot_id=sid,version_db=tree.path,
+                        candidate_paths=["workflow.py"],semantic_llm=model,semantic_max_calls=0)
+            self.assertEqual(model.calls_used,before)
+            self.assertEqual({w["path"] for w in nav["windows"]},{"workflow.py","specialists.py","combine.py"})
+
+    def test_long_path_citations_round_trip_without_changing_source(self):
+        path="python/samples/04-hosting/durabletask/05_multi_agent_orchestration_concurrency/worker.py"
+        model=Model()
+        units=[(path,104," 104 | session = agent.create_session()")]
+        hints=[{"path":path,"start_line":104,"end_line":104,"node_id":"hint","summary":path+":104 session"}]
+        with patch.object(model,"call",return_value={"content":"Creates session T10Src1.src:104.","_done_reason":"stop"}) as call:
+            r=synthesize(model,"what happens?","Use code",units,semantic_hints=hints)
+        prompt=call.call_args.args[0][-1]["content"]
+        self.assertIn("FILE: T10Src1.src",prompt)
+        self.assertNotIn(path,prompt)
+        self.assertIn(units[0][2],prompt)
+        self.assertIn(path+":104",r["answer"])
+        self.assertEqual(r["source_citations"],[path+":104"])
+        self.assertEqual(r["visible_refs"],[path+":104"])
+        self.assertEqual(r["observed_sources"],[{"path":path,"content":units[0][2]}])
+        self.assertEqual(r["citation_path_aliases"],{"T10Src1.src":path})
+
+    def test_unknown_alias_not_certified(self):
+        path="python/samples/04-hosting/durabletask/05_multi_agent_orchestration_concurrency/worker.py"
+        with patch.object(Model,"call",return_value={"content":"T10Src99.src:104 T10Src1.src:999","_done_reason":"stop"}):
+            r=synthesize(Model(),"what happens?","Use code",[(path,104,"104 | session=create()")])
+        self.assertEqual(r["source_citations"],[])
+        self.assertIn("T10Src99.src:104",r["answer"])
+        self.assertIn(path+":999",r["answer"])
+
     def test_truncated_source_answer_not_marked_complete(self):
         model=Model()
         with patch.object(model,"call",return_value={"content":"partial a.py:1","_done_reason":"length"}) as call:

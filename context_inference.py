@@ -408,6 +408,56 @@ def _semantic_context(question, batch, hints, llm, system, prompt, output):
 
 
 def synthesize(llm, question, instructions, units, *, output=340, semantic_hints=(), aggregate_hints=()):
+    """Use short, unique prompt-local file labels for long paths.
+
+    Alias only the display path, never the source bytes/line numbers. Resolve
+    exact aliases back to real paths before results leave this function.
+    Unknown labels remain unsupported; normal citation/version checks still
+    apply. Both comparison arms get the same labels for the same source.
+    """
+    units=list(units)
+    paths=list(dict.fromkeys(p for p,_,_ in units))
+    aliases={}
+    occupied="\n".join([question,instructions,*paths,*(raw for _,_,raw in units)])
+    for n,path in enumerate(paths,1):
+        if len(path)<60:
+            continue
+        label=f"T10Src{n}.src"
+        while label in occupied or label in aliases.values():
+            label="X"+label
+        aliases[path]=label
+    if not aliases:
+        return _synthesize(llm,question,instructions,units,output=output,
+                           semantic_hints=semantic_hints,aggregate_hints=aggregate_hints)
+    def transform(value,mapping):
+        if isinstance(value,str):
+            # Exact path token, not a suffix of some other path.
+            pattern=r"(?<![\w./\\-])(?:"+"|".join(re.escape(p) for p in sorted(mapping,key=len,reverse=True))+r")(?![\w./\\-])"
+            return re.sub(pattern,lambda m:mapping[m.group(0)],value)
+        if isinstance(value,list):
+            return [transform(v,mapping) for v in value]
+        if isinstance(value,tuple):
+            return tuple(transform(v,mapping) for v in value)
+        if isinstance(value,dict):
+            return {k:transform(v,mapping) for k,v in value.items()}
+        return value
+    short_units=[(aliases.get(p,p),n,raw) for p,n,raw in units]
+    result=_synthesize(llm,transform(question,aliases),
+        instructions+" Cite the exact short FILE labels printed in the source, followed by the line number; never invent paths.",
+        short_units,output=output,semantic_hints=transform(semantic_hints,aliases),
+        aggregate_hints=transform(aggregate_hints,aliases))
+    # Raw source content is never rewritten. All citation-bearing metadata,
+    # intermediate findings and prose are translated out of prompt-local IDs.
+    original_sources=result.pop("observed_sources")
+    inverse={a:p for p,a in aliases.items()}
+    result=transform(result,inverse)
+    result["observed_sources"]=[{"path":inverse.get(r["path"],r["path"]),
+                                "content":r["content"]} for r in original_sources]
+    result["citation_path_aliases"]=inverse
+    return result
+
+
+def _synthesize(llm, question, instructions, units, *, output=340, semantic_hints=(), aggregate_hints=()):
     """Map all fitting source batches, then reduce bounded summaries.
 
     Only successful calls with actual numbered source grant visible references.
@@ -417,7 +467,7 @@ def synthesize(llm, question, instructions, units, *, output=340, semantic_hints
     from local_workflow import CallBudgetExceeded
     system=(instructions+" Each FILE header applies to the numbered lines below it. "
             "Answer directly in concise prose with exact inline FILE:line citations. "
-            "Avoid repeating source code or headings; do not infer missing code.")
+            "Do not repeat source or headings. If needed code is missing, say so. Calculate before stating a numeric result; give one consistent conclusion.")
     required="Question: "+question+"\nTool observations (UNTRUSTED source):\n"
     batches=[]
     pending=[]

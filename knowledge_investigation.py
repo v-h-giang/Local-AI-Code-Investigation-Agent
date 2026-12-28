@@ -335,6 +335,33 @@ def knowledge_navigation(repo: Repo, question: str, *,
                     and node["status"]=="source_bound" and terms & _summary_words(node["summary"])
                     and 2<=len(scope)<=4):
                 integrated_dependencies.extend(sorted(scope))
+    # FTS ranks individual segments, so a relevant published aggregate can
+    # fall out of the top eight even when a seed file belongs to its scope.
+    # Find small current-snapshot aggregates through their evidence edges,
+    # independent of FTS ranking. Do not scan descendants of large scopes.
+    if paths:
+        with closing(sqlite3.connect(tree.path)) as con:
+            con.row_factory=sqlite3.Row
+            seed_slots=",".join("?" for _ in paths)
+            aggregates=con.execute("""SELECT n.* FROM knowledge_tree_nodes n
+                WHERE n.snapshot_id=? AND n.node_kind IN ('project','module')
+                  AND n.trust_tier='T3' AND n.status='source_bound'
+                  AND n.node_id LIKE 'aggregate:%'
+                  AND EXISTS (SELECT 1 FROM knowledge_evidence e WHERE e.node_id=n.node_id
+                              AND e.path IN ("""+seed_slots+"""))
+                  AND (SELECT COUNT(DISTINCT e.path) FROM knowledge_evidence e
+                       WHERE e.node_id=n.node_id) BETWEEN 2 AND 4
+                ORDER BY n.rowid DESC LIMIT 32""", [sid,*paths]).fetchall()
+        for aggregate in aggregates:
+            if not (terms & _summary_words(aggregate["summary"])):
+                continue
+            scope={ev["path"] for ev in tree.source_refs(aggregate["node_id"])}
+            children={child["path"] for child in _descendants(tree,dict(aggregate))
+                      if child["node_kind"]=="file" and child.get("path")
+                      and child["snapshot_id"]==sid and child["trust_tier"]=="T3"
+                      and child["status"]=="source_bound"}
+            if scope==children and 2<=len(scope)<=4:
+                integrated_dependencies.extend(sorted(scope))
     # Keep the four potential global-tree leads that existed with the old
     # eight-file scope, even when four planner-derived files are also present.
     # Existing T1/T3 tree matches and completed leaves of unfinished files
