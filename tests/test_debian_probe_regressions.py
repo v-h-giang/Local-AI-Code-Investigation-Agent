@@ -1,4 +1,5 @@
 """Regressions for failures observed on real Nemotron Debian probes."""
+from contextlib import closing
 from io import BytesIO
 from pathlib import Path
 import json
@@ -57,8 +58,10 @@ class DebianProbeRegression(unittest.TestCase):
             limit=SemanticCalls(bad,db,max_calls=2,identity="other@digest",num_ctx=2048)
             with self.assertRaisesRegex(ValueError,"truncated"):
                 limit.call(messages)
-            with sqlite3.connect(db) as con:
+            with closing(sqlite3.connect(db)) as con:
                 self.assertEqual(con.execute("SELECT count(*) FROM knowledge_semantic_inputs").fetchone()[0],1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                con.execute("SELECT 1")
             self.assertEqual(limit.calls,2)
 
     def test_truncated_t3_cannot_publish_even_with_a_one_call_budget(self):
