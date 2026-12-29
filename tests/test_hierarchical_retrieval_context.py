@@ -5,7 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from codebase import Repo
-from context_inference import distinct_windows, source_units, synthesize, request, reduce_findings
+from context_inference import (distinct_windows, source_units, synthesize, request, reduce_findings,
+                               observed_citation_refs, fits)
 from knowledge_investigation import knowledge_navigation
 from repository_knowledge_tree import RepositoryKnowledgeTree
 from source_versions import SourceVersionStore
@@ -98,6 +99,68 @@ class MultiWindowContextTests(unittest.TestCase):
         self.assertEqual(result["reduction_calls"],1)
         self.assertEqual(result["reduction_trace"][0]["raw_verification_refs"],
                          ["a.py:1","a.py:2","a.py:3","a.py:4"])
+
+    def test_citation_ranges_require_complete_visible_span(self):
+        allowed={"a.py:1","a.py:2","a.py:3","a.py:5","other.py:1"}
+        self.assertEqual(observed_citation_refs("a.py:1-3 then a.py:2",allowed),
+                         ["a.py:1","a.py:2","a.py:3"])
+        self.assertEqual(observed_citation_refs(
+            "a.py:3-1; a.py:3-5; a.py:1-101; a.py:1-999999999999; "
+            "wrong/a.py:1; other.py:1",allowed),["other.py:1"])
+        self.assertEqual(observed_citation_refs("a.py:0; a.py:1-; a.py:9",allowed),[])
+
+    def test_final_reduction_retains_contiguous_context_around_span(self):
+        llm=FakeOllama()
+        lines={1:"try:",2:"    initialize()",3:"",4:"    # repeated operation",
+               5:"    while condition:",6:"        process()",7:"except Stop:",
+               8:"    record_error()",9:"",10:"finalize()",12:"not_in_same_region()"}
+        units=[("control.py",n,f"{n} | {raw}") for n,raw in lines.items()]
+        findings=[{"text":"Repeated operation at control.py:5-6.",
+                   "refs":observed_citation_refs("control.py:5-6",
+                          {f"control.py:{n}" for n in lines})},
+                  {"text":"No relevant details in another batch.","refs":[]}]
+        before=[dict(row) for row in findings]
+        def call(messages,**kw):
+            prompt=messages[-1]["content"]
+            self.assertIn("2 |     initialize()",prompt)
+            self.assertIn("8 |     record_error()",prompt)
+            self.assertIn("10 | finalize()",prompt)
+            self.assertNotIn("12 |",prompt)
+            self.assertTrue(fits(llm,messages[0]["content"],prompt,kw["num_predict"]))
+            return {"content":"Observed operation in control.py:5-6."}
+        with patch.object(llm,"call",side_effect=call):
+            result=reduce_findings(llm,"Explain lifecycle",findings,observed_units=units)
+        self.assertEqual(result["reduction_calls"],1)
+        self.assertEqual(result["represented_batch_ids"],[1,2])
+        self.assertEqual(findings,before)
+        trace=result["reduction_trace"][0]
+        self.assertEqual(trace["raw_verification_anchor_refs"],["control.py:5","control.py:6"])
+        self.assertEqual(trace["raw_verification_omitted_anchor_refs"],[])
+        self.assertNotIn("control.py:12",trace["raw_verification_refs"])
+
+    def test_final_verification_records_anchors_dropped_for_budget(self):
+        llm=FakeOllama()
+        # One valid but enormous raw line can't fit. Do not silently claim
+        # that it was checked, or add model calls to compensate.
+        units=[("a.py",1,"1 | "+"x"*5000),("a.py",2,"2 | value=1")]
+        findings=[{"text":"a.py:1 operation","refs":["a.py:1"]},
+                  {"text":"a.py:2 assignment","refs":["a.py:2"]}]
+        with patch.object(llm,"call",return_value={"content":"a.py:2 assignment"}):
+            result=reduce_findings(llm,"Explain",findings,observed_units=units)
+        self.assertEqual(result["reduction_calls"],1)
+        trace=result["reduction_trace"][0]
+        self.assertEqual(trace["raw_verification_anchor_refs"],["a.py:1","a.py:2"])
+        self.assertEqual(trace["raw_verification_refs"],["a.py:2"])
+        self.assertEqual(trace["raw_verification_omitted_anchor_refs"],["a.py:1"])
+
+    def test_synthesis_propagates_full_map_and_answer_ranges(self):
+        llm=FakeOllama()
+        with patch.object(llm,"call",return_value={"content":"Operation a.py:1-3."}):
+            result=synthesize(llm,"Explain operation","Read source.",
+                              [("a.py",n,f"{n} | value_{n}=1") for n in range(1,4)])
+        expected=["a.py:1","a.py:2","a.py:3"]
+        self.assertEqual(result["batch_findings"][0]["refs"],expected)
+        self.assertEqual(result["source_citations"],expected)
 
     def test_reduction_empty_response_is_explicit_and_preserves_findings(self):
         llm=FakeOllama()
