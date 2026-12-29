@@ -28,6 +28,20 @@ CAPACITY={"InsufficientInstanceCapacity","InsufficientFreeAddressesInSubnet","Un
 ACTIVE={"pending","running","stopping","stopped","shutting-down"}
 
 def err(e):return getattr(e,"response",{}).get("Error",{}).get("Code",type(e).__name__)
+TRANSIENT={"EndpointConnectionError","ConnectTimeoutError","ReadTimeoutError","ConnectionClosedError",
+           "HTTPClientError","ProxyConnectionError","ConnectionError","TimeoutError",
+           "RequestTimeout","RequestTimeoutException","Throttling","ThrottlingException",
+           "RequestLimitExceeded","ServiceUnavailable","InternalError","InternalFailure","SlowDown","500","503"}
+
+def retry_io(fn,label,attempts=3):
+    for i in range(attempts):
+        try:return fn()
+        except Exception as e:
+            if err(e) not in TRANSIENT or i+1==attempts:raise
+            delay=5*2**i
+            print(label,err(e),"retry in",delay,"s",flush=True)
+            time.sleep(delay)
+
 def local_error(e):
     # Print actionable file/OS details without dumping signed AWS URLs.
     if isinstance(e,OSError):
@@ -159,18 +173,32 @@ def instances(ec2,s):
     return [x for pg in ec2.get_paginator("describe_instances").paginate(Filters=[{"Name":"tag:T07RunId","Values":[s["run"]]}])
             for r in pg["Reservations"] for x in r["Instances"]]
 def terminate(ec2,s):
-    ids=set(s["ids"])
+    ids=set(s["ids"]);confirmed=set()
     for _ in range(6 if s.get("uncertain") and not ids else 1):
-        try:ids.update(x["InstanceId"] for x in instances(ec2,s) if x["State"]["Name"] in ACTIVE)
+        try:
+            for x in instances(ec2,s):
+                if x["State"]["Name"]=="terminated":confirmed.add(x["InstanceId"])
+                elif x["State"]["Name"] in ACTIVE:ids.add(x["InstanceId"])
         except Exception as e:
             print("Instance lookup",err(e),flush=True)
             if not ids:raise
-        if ids:break
+        if ids or confirmed:break
         if s.get("uncertain"):time.sleep(3)
-    if not ids:return not s.get("uncertain",False)
-    print("Terminating",sorted(ids),flush=True)
-    ec2.terminate_instances(InstanceIds=sorted(ids))
-    ec2.get_waiter("instance_terminated").wait(InstanceIds=sorted(ids),WaiterConfig={"Delay":10,"MaxAttempts":30})
+    if not ids:return bool(confirmed) or not s.get("uncertain",False)
+    for iid in sorted(ids-confirmed):
+        print("Terminating",iid,flush=True)
+        try:
+            ec2.terminate_instances(InstanceIds=[iid])
+            ec2.get_waiter("instance_terminated").wait(InstanceIds=[iid],WaiterConfig={"Delay":10,"MaxAttempts":30})
+        except Exception as e:
+            if err(e)!="InvalidInstanceID.NotFound":raise
+            # A missing ID alone is not proof of termination (EC2 eventual consistency).
+            listed=instances(ec2,s)
+            if not any(x["InstanceId"]==iid and x["State"]["Name"]=="terminated" for x in listed):
+                s["termination_error"]="InvalidInstanceID.NotFound: no explicit terminal state for "+iid
+                print("TERMINATION UNCONFIRMED",s["termination_error"],flush=True)
+                return False
+    s.pop("termination_error",None)
     return True
 
 def delete_groups(ec2,s):
@@ -199,6 +227,28 @@ def pull(s3,s,root):
             with ZipFile(tmp) as z:
                 if z.testzip() is not None or "checkpoint_manifest.json" not in z.namelist():raise RuntimeError("Invalid artifact archive")
         tmp.replace(p);s["downloaded"][key]=h["ETag"];print("Saved",p,h["ContentLength"],flush=True)
+    return (root/"final.zip").is_file()
+
+def monitor(ec2,s3,s,root,path,deadline):
+    delay=5
+    while time.monotonic()<deadline:
+        try:
+            if pull(s3,s,root):
+                state_write(path,s);return True
+            listed=instances(ec2,s)
+            if listed and all(x["State"]["Name"] in ("terminated","shutting-down") for x in listed):
+                time.sleep(min(3,max(0,deadline-time.monotonic())))
+                final=pull(s3,s,root);state_write(path,s);return final
+            delay=5;pause=15
+        except Exception as e:
+            if err(e) not in TRANSIENT:raise
+            s["monitor_network_errors"]=s.get("monitor_network_errors",0)+1
+            s["last_monitor_error"]=err(e)
+            print("Monitor connection lost:",err(e),"retry in",delay,"s; EC2 left running until original deadline",flush=True)
+            pause=delay;delay=min(delay*2,60)
+        state_write(path,s)
+        if (root/"final.zip").is_file():return True
+        time.sleep(min(pause,max(0,deadline-time.monotonic())))
     return (root/"final.zip").is_file()
 
 def inspect_final(root,requested=None,warm_sha=None):
@@ -333,24 +383,22 @@ def launch(a,ec2,ssm,s3,account):
             print("EC2",instance["InstanceId"],r,flush=True);break
         if not s["ids"]:raise RuntimeError("No Spot capacity; no On-Demand fallback")
         deadline=time.monotonic()+a.max_minutes*60
-        while time.monotonic()<deadline:
-            final=pull(s3,s,root);state_write(path,s)
-            if final:break
-            listed=instances(ec2,s)
-            if listed and all(x["State"]["Name"] in ("terminated","shutting-down") for x in listed):
-                time.sleep(3);final=pull(s3,s,root);break
-            time.sleep(15)
+        final=monitor(ec2,s3,s,root,path,deadline)
     except KeyboardInterrupt:print("Ctrl+C: retrieving checkpoint and terminating",flush=True)
     except Exception as e:
         print("Launch/run error",err(e),flush=True)
         if isinstance(e,RuntimeError):print(str(e),flush=True)
     finally:
         if s["bucket_created"]:
-            try:final=pull(s3,s,root)
+            try:final=retry_io(lambda:pull(s3,s,root),"Download")
             except Exception as e:print("Download error",err(e),flush=True)
-        try:terminated=terminate(ec2,s)
-        except Exception as e:print("TERMINATION UNCONFIRMED",err(e),flush=True)
+        final=final or (root/"final.zip").is_file()
+        state_write(path,s)
+        try:terminated=retry_io(lambda:terminate(ec2,s),"Terminate")
+        except Exception as e:
+            s["termination_error"]=err(e);print("TERMINATION UNCONFIRMED",err(e),flush=True)
         s["termination_confirmed"]=terminated
+        state_write(path,s)
         if terminated:
             delete_groups(ec2,s)
             if final or (not s["ids"] and not s["uncertain"]):
@@ -363,20 +411,32 @@ def launch(a,ec2,ssm,s3,account):
 
 def recover(a):
     path=a.recover.resolve();s=json.loads(path.read_text())
-    ec2,_,s3,account=clients(s["profile"],s["region"])
+    ec2,_,s3,account=retry_io(lambda:clients(s["profile"],s["region"]),"AWS connection")
     if s["account"]!=account:raise RuntimeError("Different AWS account")
     final=(path.parent/"final.zip").is_file()
     if not s.get("bucket_deleted"):
-        try:final=pull(s3,s,path.parent)
+        try:
+            final=retry_io(lambda:pull(s3,s,path.parent),"Artifact recovery")
+            s.pop("recovery_download_error",None)
         except Exception as e:
+            s["recovery_download_error"]=err(e)
             print("Artifact recovery error",err(e),flush=True)
-            if not a.abort:raise
+    final=final or (path.parent/"final.zip").is_file()
+    # Persist the artifact verdict before any potentially failing cleanup API.
+    passed=record_final(path.parent,s);state_write(path,s)
     if a.abort or final:
-        if not s.get("termination_confirmed"):s["termination_confirmed"]=terminate(ec2,s)
+        if not s.get("termination_confirmed"):
+            try:s["termination_confirmed"]=retry_io(lambda:terminate(ec2,s),"Terminate")
+            except Exception as e:
+                s["termination_confirmed"]=False;s["termination_error"]=err(e)
+                print("TERMINATION UNCONFIRMED",err(e),flush=True)
+            state_write(path,s)
         if s["termination_confirmed"]:
             delete_groups(ec2,s)
-            if final:clean_s3(s3,s)
-    passed=record_final(path.parent,s);state_write(path,s)
+            if final:
+                try:retry_io(lambda:clean_s3(s3,s),"S3 cleanup")
+                except Exception as e:print("S3 cleanup",err(e),flush=True)
+    state_write(path,s)
     print("Recovery",path,"final",final,"terminated",s.get("termination_confirmed"));return 0 if final and s.get("termination_confirmed") and passed else 2
 
 def main():

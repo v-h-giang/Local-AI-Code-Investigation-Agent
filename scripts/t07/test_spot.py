@@ -213,6 +213,53 @@ class Tests(unittest.TestCase):
             self.assertFalse(json.loads(path.read_text())["test_result"]["structural_pass"])
     def test_ctrl_c_cleanup_preserves_checkpoint(self):
         code,state=self.run_fake([KeyboardInterrupt(),False]);self.assertEqual(code,2);self.assertFalse(state["bucket_deleted"])
+    def test_monitor_retries_network_without_terminating(self):
+        class EndpointConnectionError(Exception):pass
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);path=root/"aws-state.json";state={}
+            with patch.object(s,"pull",side_effect=[EndpointConnectionError(),EndpointConnectionError(),True]),patch.object(s.time,"sleep") as sleep,patch.object(s,"terminate") as term,redirect_stdout(StringIO()):
+                self.assertTrue(s.monitor(None,None,state,root,path,s.time.monotonic()+60))
+            term.assert_not_called()
+            self.assertEqual([c.args[0] for c in sleep.call_args_list],[5,10])
+            self.assertEqual(json.loads(path.read_text())["monitor_network_errors"],2)
+
+    def test_monitor_nontransient_error_not_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            with patch.object(s,"pull",side_effect=PermissionError()) as pull,patch.object(s.time,"sleep") as sleep:
+                with self.assertRaises(PermissionError):
+                    s.monitor(None,None,{},root,root/"aws-state.json",s.time.monotonic()+60)
+            self.assertEqual(pull.call_count,1);sleep.assert_not_called()
+
+    def test_monitor_respects_deadline(self):
+        class EndpointConnectionError(Exception):pass
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            with patch.object(s,"pull",side_effect=EndpointConnectionError()),patch.object(s.time,"monotonic",side_effect=[0,1,3]),patch.object(s.time,"sleep") as sleep,redirect_stdout(StringIO()):
+                self.assertFalse(s.monitor(None,None,{},root,root/"aws-state.json",3))
+            sleep.assert_called_once_with(2)
+
+    def test_recovery_persists_artifact_on_missing_instance(self):
+        class Missing(Exception):
+            response={"Error":{"Code":"InvalidInstanceID.NotFound"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);path=root/"aws-state.json";write_archive(root)
+            s.state_write(path,{"profile":"GjngLaton","region":"ap-northeast-1","account":"acct","bucket_deleted":False,"termination_confirmed":False,"groups":[],"ids":["i-example"],"run":"test"})
+            e=FakeEC2()
+            with patch.object(e,"terminate_instances",side_effect=Missing()),patch.object(s,"instances",return_value=[]),patch.object(s,"clients",return_value=(e,None,FakeS3(),"acct")),patch.object(s,"pull",return_value=True),patch.object(s,"clean_s3") as clean,redirect_stdout(StringIO()):
+                self.assertEqual(s.recover(SimpleNamespace(recover=path,abort=False)),2)
+            state=json.loads(path.read_text())
+            self.assertTrue(state["test_result"]["structural_pass"])
+            self.assertFalse(state["termination_confirmed"])
+            self.assertIn("InvalidInstanceID.NotFound",state["termination_error"])
+            clean.assert_not_called()
+
+    def test_already_terminated_does_not_terminate_again(self):
+        e=FakeEC2()
+        with patch.object(s,"instances",return_value=[{"InstanceId":"i-example","State":{"Name":"terminated"}}]):
+            self.assertTrue(s.terminate(e,{"ids":["i-example"]}))
+        self.assertEqual(e.terminated,[])
+
     def test_preview_no_resources(self):
         a=SimpleNamespace(max_price=.25,max_minutes=120,subnet_id=None,instance_types=s.TYPES,min_vcpus=8,launch=False)
         with patch.object(s,"offers",return_value=[{"price":.10}]),redirect_stdout(StringIO()):
