@@ -116,6 +116,35 @@ class Tests(unittest.TestCase):
             self.assertEqual(z.read("app/scripts/t07/replay_reasoning.py"),b"replay_reasoning.py")
         self.assertEqual(prov["archive_sha256"],hashlib.sha256(seed).hexdigest())
 
+    def test_restore_case_closes_sqlite_before_return(self):
+        sys.path.insert(0,str(s.ROOT))
+        from scripts.t07 import replay_reasoning as rr
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);source=root/"original.sqlite"
+            con=sqlite3.connect(source)
+            con.execute("CREATE TABLE repository_meta(key TEXT,value TEXT)")
+            con.execute("INSERT INTO repository_meta VALUES('root','old')")
+            con.commit();con.close()
+            data=BytesIO()
+            with ZipFile(data,"w") as z:z.write(source,"acceptance/multi.sqlite")
+            real_connect=sqlite3.connect;opened=[]
+            def capture(*a,**k):
+                c=real_connect(*a,**k);opened.append(c);return c
+            report={"source":{"example.py":"x=1\n"},"snapshot_id":1}
+            # Keep strong refs to connections so GC cannot mask a handle leak.
+            tree=Mock();tree.store.read_raw.return_value=b"x=1\n"
+            with ZipFile(data) as z,patch.object(rr.sqlite3,"connect",side_effect=capture),patch.object(rr,"RepositoryKnowledgeTree",return_value=tree):
+                rr.restore_case(z,root,"A",report)
+            self.assertEqual(len(opened),1)
+            with self.assertRaises(sqlite3.ProgrammingError):opened[0].execute("SELECT 1")
+            (root/"A.sqlite").unlink()
+
+    def test_preflight_only_never_calls_aws(self):
+        with patch.object(sys,"argv",["run_spot","--preflight-only","--cases","reasoning","--warm-archive","seed.zip"]),patch.object(s,"build_bundle",return_value=("a"*40,b"bundle",{"mode":"warm_replay"})),patch.object(s,"clients",side_effect=AssertionError("AWS must not be called")),redirect_stdout(StringIO()) as out:
+            self.assertEqual(s.main(),0)
+        self.assertIn("Local preflight PASS",out.getvalue())
+
     def test_cloud_warm_command_never_calls_cold_acceptance(self):
         spec=importlib.util.spec_from_file_location("t07_cloud",Path(s.__file__).with_name("cloud.py"))
         cloud=importlib.util.module_from_spec(spec)

@@ -28,6 +28,13 @@ CAPACITY={"InsufficientInstanceCapacity","InsufficientFreeAddressesInSubnet","Un
 ACTIVE={"pending","running","stopping","stopped","shutting-down"}
 
 def err(e):return getattr(e,"response",{}).get("Error",{}).get("Code",type(e).__name__)
+def local_error(e):
+    # Print actionable file/OS details without dumping signed AWS URLs.
+    if isinstance(e,OSError):
+        return f"{type(e).__name__}: {e.strerror or str(e)}"+(
+            f" | path={e.filename}" if e.filename else "")+(
+            f" | target={e.filename2}" if getattr(e,"filename2",None) else "")
+    return f"{type(e).__name__}: {e}"
 def state_write(p,d):
     t=p.with_suffix(".tmp");t.write_text(json.dumps(d,indent=2,default=str),encoding="utf-8");t.replace(p)
 def clients(profile,region):
@@ -285,7 +292,12 @@ def launch(a,ec2,ssm,s3,account):
     print(f"Configured compute cap estimate ${a.max_price*a.max_minutes/60:.2f}, plus EBS/IP/S3/transfer and teardown time.")
     if not a.launch:print("Preview only. Add --launch to create billable resources.");return 0
     warm=getattr(a,"warm_archive",None)
-    commit,blob,prov=build_bundle(a.repo,a.worker_source,warm)
+    print("Local preflight: preparing committed bundle"+(" and warm SQLite archive" if warm else ""),flush=True)
+    try:
+        commit,blob,prov=build_bundle(a.repo,a.worker_source,warm)
+    except Exception as e:
+        raise RuntimeError("Local bundle preflight failed: "+local_error(e)) from e
+    print("Local preflight passed; preparing recovery state",flush=True)
     run=uuid.uuid4().hex;root=a.out.resolve()/("t07-"+run[:12]);root.mkdir(parents=True);path=root/"aws-state.json"
     s=dict(run=run,profile=a.profile,region=a.region,account=account,bucket="t07-accept-"+run,bucket_created=False,bucket_deleted=False,
           ids=[],groups=[],downloaded={},commit=commit,uncertain=False,minutes=a.max_minutes,max_price=a.max_price,cases=a.cases,warm_sha256=prov.get("archive_sha256"));state_write(path,s)
@@ -377,11 +389,20 @@ def main():
     p.add_argument("--batch",choices=[64,128,256,512],type=int,default=128)
     p.add_argument("--cases",nargs="+",choices=["multi","sql","worker","reasoning"],default=["multi","sql","worker"])
     p.add_argument("--warm-archive",type=Path,help="Reuse a previous cold T10 final.zip on EC2; no semantic learning")
+    p.add_argument("--preflight-only",action="store_true",help="Validate committed bundle locally, without AWS credentials or EC2")
     p.add_argument("--launch",action="store_true");p.add_argument("--recover",type=Path);p.add_argument("--abort",action="store_true");a=p.parse_args()
     if not 10<=a.max_minutes<=360 or not 0<a.max_price<=2:p.error("Use 10..360 min and price >0 <=2 USD/hour")
     if "reasoning" in a.cases and a.cases!=["reasoning"]:p.error("T10 reasoning must run separately")
     if a.warm_archive and (a.cases!=["reasoning"] or a.worker_source or a.batch not in (64,128) or a.recover):
         p.error("--warm-archive requires --cases reasoning, batch 64/128, no --worker-source or --recover")
+    if a.preflight_only:
+        if a.launch or a.recover or a.abort:p.error("--preflight-only cannot launch or recover")
+        try:
+            commit,blob,prov=build_bundle(a.repo,a.worker_source,a.warm_archive)
+        except Exception as e:
+            raise RuntimeError("Local bundle preflight failed: "+local_error(e)) from e
+        print("Local preflight PASS",commit,"bundle bytes",len(blob),"mode",prov.get("mode","cold"))
+        return 0
     if a.recover:return recover(a)
     if a.abort:p.error("--abort requires --recover")
     return launch(a,*clients(a.profile,a.region))
@@ -391,4 +412,5 @@ if __name__=="__main__":
     except Exception as e:
         print("ERROR",err(e),file=sys.stderr)
         if isinstance(e,RuntimeError):print(str(e),file=sys.stderr)
+        elif isinstance(e,OSError):print(local_error(e),file=sys.stderr)
         sys.exit(2)

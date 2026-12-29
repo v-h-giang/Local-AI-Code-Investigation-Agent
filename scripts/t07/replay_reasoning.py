@@ -6,6 +6,7 @@ A new result directory holds copied databases and real-model call traces.
 """
 from __future__ import annotations
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import re
@@ -56,7 +57,7 @@ def restore_case(archive,out,version,report):
     if archive.getinfo(entry).file_size>50_000_000:
         raise ValueError("Unexpectedly large SQLite fixture")
     db.write_bytes(archive.read(entry))
-    with sqlite3.connect(db) as con:
+    with closing(sqlite3.connect(db)) as con, con:
         if con.execute("PRAGMA quick_check").fetchone()!=("ok",):
             raise ValueError("Invalid SQLite archive")
         if con.execute("UPDATE repository_meta SET value=? WHERE key='root'",(str(root),)).rowcount!=1:
