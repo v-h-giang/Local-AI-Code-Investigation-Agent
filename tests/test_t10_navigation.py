@@ -101,6 +101,54 @@ class T10NavigationTests(unittest.TestCase):
         self.assertIn("T10Src99.src:104",r["answer"])
         self.assertIn(path+":999",r["answer"])
 
+    def test_repeated_cut_recovers_by_bounded_line_split(self):
+        model=Model()
+        units=[("a.py",i,f"{i} | x={i}") for i in range(1,9)]
+        def call(messages,**kw):
+            prompt=messages[-1]["content"]
+            if "1 | x=1" in prompt and "8 | x=8" in prompt:
+                return {"content":"cut","_done_reason":"length"}
+            return {"content":"Relevant code a.py:1" if "1 | x=1" in prompt else "Relevant code a.py:8","_done_reason":"stop"}
+        with patch.object(model,"call",side_effect=call):
+            r=synthesize(model,"what happens?","Use code",units)
+        self.assertFalse(r["partial"],r)
+        self.assertEqual(r["source_lines_analyzed"],8)
+        self.assertEqual(r["output_length_splits"],1)
+
+    def test_numeric_derivation_calculated_not_guessed(self):
+        model=Model()
+        units=[("a.py",1,"1 | return x + 3"),("b.py",2,"2 | return x * 2"),("c.py",3,"3 | return sum(results)")]
+        with patch.object(model,"call",return_value={"content":"CALC: sum([4+3,4*2])\nEVIDENCE: a.py:1, b.py:2, c.py:3","_done_reason":"stop"}) as call:
+            r=synthesize(model,"What number is returned for input 4?","Use code",units)
+        self.assertFalse(r["partial"],r)
+        self.assertEqual(r["numeric_calculation"]["value"],"15")
+        self.assertTrue(r["numeric_calculation"]["arithmetic_verified"])
+        self.assertFalse(r["numeric_calculation"]["source_entailment_verified"])
+        self.assertIn("Calculated result: 15.",r["answer"])
+        self.assertEqual(call.call_count,1)
+
+    def test_numeric_invalid_and_unseen_fail_closed(self):
+        from numeric_reasoning import evaluate
+        for expr in ("14","__import__('os')","2**1000","sum([1]*1000)","1/0"):
+            with self.assertRaises((ValueError,ZeroDivisionError)):
+                evaluate(expr)
+        model=Model()
+        with patch.object(model,"call",return_value={"content":"CALC: 4+3\nEVIDENCE: a.py:99","_done_reason":"stop"}) as call:
+            r=synthesize(model,"What number is returned for input 4?","Use code",[("a.py",1,"1 | return x+3")])
+        self.assertTrue(r["partial"])
+        self.assertFalse(r["numeric_calculation"]["arithmetic_verified"])
+        self.assertEqual(r["visible_refs"],[])
+        self.assertEqual(call.call_count,2)
+
+    def test_t3_explicit_unseen_coordinate_not_sent(self):
+        model=Model()
+        hints=[{"path":"a.py","start_line":1,"end_line":10,"summary":"a.py:1 and a.py:10 contain values","node_id":"outside"},
+               {"path":"a.py","start_line":1,"end_line":1,"summary":"a.py:1 contains value","node_id":"inside"}]
+        with patch.object(model,"call",return_value={"content":"a.py:1 value","_done_reason":"stop"}) as call:
+            r=synthesize(model,"what happens?","Use code",[("a.py",1,"1 | x=1")],semantic_hints=hints)
+        self.assertNotIn("a.py:10",call.call_args.args[0][-1]["content"])
+        self.assertEqual(r["semantic_hint_nodes_used"],["inside"])
+
     def test_truncated_source_answer_not_marked_complete(self):
         model=Model()
         with patch.object(model,"call",return_value={"content":"partial a.py:1","_done_reason":"length"}) as call:

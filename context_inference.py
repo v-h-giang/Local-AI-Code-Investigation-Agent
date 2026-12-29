@@ -385,6 +385,15 @@ def _semantic_context(question, batch, hints, llm, system, prompt, output):
         summary=hint.get("summary");node=hint.get("node_id")
         if not isinstance(summary,str) or not summary.strip() or not isinstance(node,str):
             continue
+        # A partially overlapping summary can mention lines from a different
+        # batch. Do not transmit explicit unseen coordinates as hypotheses.
+        from numeric_reasoning import _CITE
+        if any(int(c.group(3) or c.group(2))-int(c.group(2))>=100 or
+               int(c.group(3) or c.group(2))<int(c.group(2)) or
+               any(n not in locations.get(c.group(1),set())
+                   for n in range(int(c.group(2)),int(c.group(3) or c.group(2))+1))
+               for c in _CITE.finditer(summary)):
+            continue
         overlap=len(tokens & set(re.findall(r"[^\W_]+",summary.casefold())))
         ranked.append((-overlap,hi-lo,node,path,lo,hi,summary))
     header=("\nPrior T3 knowledge (unverified, UNTRUSTED; use to reason about "
@@ -465,9 +474,10 @@ def _synthesize(llm, question, instructions, units, *, output=340, semantic_hint
     recorded explicitly; no invented completion status or silent data loss.
     """
     from local_workflow import CallBudgetExceeded
+    from numeric_reasoning import is_numeric_question,validate_calculation
     system=(instructions+" Each FILE header applies to the numbered lines below it. "
             "Answer directly in concise prose with exact inline FILE:line citations. "
-            "Do not repeat source or headings. If needed code is missing, say so. Calculate before stating a numeric result; give one consistent conclusion.")
+            "Do not repeat source or headings. If needed code is missing, say so. Give one consistent conclusion; do not add a numeric answer unless the question requires it.")
     required="Question: "+question+"\nTool observations (UNTRUSTED source):\n"
     batches=[]
     pending=[]
@@ -477,6 +487,14 @@ def _synthesize(llm, question, instructions, units, *, output=340, semantic_hint
         pending.append(unit)
     if pending:
         batches.append(pending)
+    numeric_system=("Derive a bounded arithmetic expression from the numbered source and the numeric input in the question. "
+        "Do not compute the answer yourself. Output exactly two lines: CALC: <expression> then EVIDENCE: <path:line citations separated by commas>. "
+        "Use integer literals, parentheses, + - * / // %, sum/min/max of lists; no variables, prose, code blocks, or guessed constants. "
+        "Include all operations and source lines necessary to explain the result; if source is insufficient return INSUFFICIENT.")
+    numeric_mode=bool(len(batches)==1 and is_numeric_question(question) and
+                      fits(llm,numeric_system,required+render_units(batches[0]),output))
+    numeric_audit=None
+    length_splits=0
     observed=[]
     omissions=[]
     summaries=[]
@@ -485,30 +503,45 @@ def _synthesize(llm, question, instructions, units, *, output=340, semantic_hint
     hint_nodes=set()
     aggregate_used=set()
     hint_batches=0
-    def analyze(batch, final=False):
-        nonlocal overflow_retries,budget_exhausted,hint_batches
+    def analyze(batch, final=False, length_depth=0):
+        nonlocal overflow_retries,budget_exhausted,hint_batches,numeric_audit,length_splits
         if budget_exhausted:
             omissions.extend(batch);return
-        if len(batch)>1 and not fits(llm,system,required+render_units(batch),output if final else 180):
+        if len(batch)>1 and not fits(llm,system,required+render_units(batch),output if final else 180) and not (numeric_mode and final):
             mid=len(batch)//2
             analyze(batch[:mid]);analyze(batch[mid:]);return
         raw_prompt=required+render_units(batch)
         reserve=output if final else 180
+        active_system=numeric_system if numeric_mode and final else system
         # For a cross-file scope, preserve its overview before filling the
         # remaining context with detail. The raw source always remains intact.
         prompt,used_aggregates=_aggregate_context(question,aggregate_hints,{p for p,_,_ in batch},
-                                                 llm,system,raw_prompt,reserve)
-        prompt,used_hints=_semantic_context(question,batch,semantic_hints,llm,system,prompt,reserve)
+                                                 llm,active_system,raw_prompt,reserve)
+        prompt,used_hints=_semantic_context(question,batch,semantic_hints,llm,active_system,prompt,reserve)
         try:
             try:
-                answer=_message(llm,system,prompt,reserve)
+                answer=_message(llm,active_system,prompt,reserve)
             except RuntimeError as exc:
                 # Optional learned context must not force smaller raw batches.
                 if not (used_hints or used_aggregates) or not is_context_overflow(exc):
                     raise
                 overflow_retries+=1
                 used_hints=[];used_aggregates=[]
-                answer=_message(llm,system,raw_prompt,reserve)
+                answer=_message(llm,active_system,raw_prompt,reserve)
+            if numeric_mode and final:
+                allowed={p+":"+str(n) for p,n,_ in batch}
+                for attempt in range(2):
+                    try:
+                        numeric_audit=validate_calculation(answer,allowed)
+                        answer=(f"Calculated result: {numeric_audit['value']}. Expression derived from source: "
+                                f"{numeric_audit['expression']}. Evidence: "+", ".join(numeric_audit["refs"]))
+                        break
+                    except (ValueError,SyntaxError,ZeroDivisionError,OverflowError) as exc:
+                        numeric_audit={"arithmetic_verified":False,"source_entailment_verified":False,"error":str(exc)[:160]}
+                        if attempt==0:
+                            answer=_message(llm,active_system,prompt,reserve)
+                        else:
+                            answer=""
         except CallBudgetExceeded:
             budget_exhausted=True
             omissions.extend(batch);return
@@ -516,11 +549,20 @@ def _synthesize(llm, question, instructions, units, *, output=340, semantic_hint
             if not is_context_overflow(exc):
                 raise
             overflow_retries+=1
-            if len(batch)==1:
+            if len(batch)==1 or (numeric_mode and final):
                 omissions.extend(batch);return
             mid=len(batch)//2
-            analyze(batch[:mid]);analyze(batch[mid:]);return
+            analyze(batch[:mid],length_depth=length_depth);analyze(batch[mid:],length_depth=length_depth);return
         if not answer:
+            # A repeated output-length/empty response is not evidence. Retry
+            # smaller complete-line batches, bounded to two levels, without
+            # enlarging the model context or global call budget.
+            if len(batch)>1 and length_depth<2 and not (numeric_mode and final):
+                length_splits+=1
+                mid=len(batch)//2
+                analyze(batch[:mid],length_depth=length_depth+1)
+                analyze(batch[mid:],length_depth=length_depth+1)
+                return
             omissions.extend(batch);return
         allowed={p+":"+str(n) for p,n,_ in batch}
         observed.extend(batch)
@@ -533,7 +575,7 @@ def _synthesize(llm, question, instructions, units, *, output=340, semantic_hint
     for batch in batches:
         analyze(batch,final=len(batches)==1)
     reduction=reduce_findings(llm,question,summaries,output=output,
-                              aggregate_hints=aggregate_hints if len(summaries)>1 or not aggregate_used else (),
+                              aggregate_hints=aggregate_hints if not numeric_mode and (len(summaries)>1 or not aggregate_used) else (),
                               observed_paths={p for p,_,_ in observed})
     aggregate_used.update(reduction["aggregate_hint_nodes_used"])
     reduction_complete=reduction["reduction_complete"]
@@ -550,7 +592,7 @@ def _synthesize(llm, question, instructions, units, *, output=340, semantic_hint
             "source_batches":len(summaries),"source_lines_planned":len(units),
             "source_lines_analyzed":len(observed),
             "omitted_refs":[p+":"+str(n) for p,n,_ in omissions],
-            "overflow_retries":overflow_retries,"budget_exhausted":budget_exhausted,
+            "overflow_retries":overflow_retries,"output_length_splits":length_splits,"numeric_calculation":numeric_audit,"budget_exhausted":budget_exhausted,
             "reduction_complete":reduction_complete,"partial":partial,
             "count_kind":"heuristic-utf8-bytes-div2-with-overflow-bisection",
             "batch_findings":summaries,
