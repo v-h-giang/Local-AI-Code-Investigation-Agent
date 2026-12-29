@@ -127,6 +127,33 @@ class T10NavigationTests(unittest.TestCase):
         self.assertIn("Calculated result: 15.",r["answer"])
         self.assertEqual(call.call_count,1)
 
+    def test_numeric_repair_changes_instruction_and_maps_ids(self):
+        model=Model()
+        units=[("a.py",1,"1 | return x + 3"),("b.py",2,"2 | return x * 2"),("c.py",3,"3 | return sum(results)")]
+        out=[{"content":"CALC: len(4)+3+len(4)*2\nEVIDENCE: 5:2, 6:6, 1:2","_done_reason":"stop"},
+             {"content":"CALC: sum([4+3,4*2])\nEVIDENCE: E1, E2, E3","_done_reason":"stop"}]
+        with patch.object(model,"call",side_effect=out) as call:
+            r=synthesize(model,"What number is returned for length 4?","Use code",units)
+        self.assertFalse(r["partial"],r)
+        self.assertEqual(r["numeric_calculation"]["value"],"15")
+        self.assertEqual(r["numeric_calculation"]["refs"],["a.py:1","b.py:2","c.py:3"])
+        self.assertIn("[E1] 1 | return x + 3",call.call_args_list[0].args[0][-1]["content"])
+        self.assertIn("Previous response rejected",call.call_args_list[1].args[0][0]["content"])
+
+    def test_numeric_unknown_evidence_id_is_rejected(self):
+        from numeric_reasoning import validate_calculation
+        with self.assertRaises(ValueError):
+            validate_calculation("CALC: 4+3\nEVIDENCE: E9",{"a.py:1"},{"E1":"a.py:1"})
+
+    def test_hint_fragment_can_fit_without_unseen_citations(self):
+        model=Model()
+        hints=[{"path":"a.py","start_line":1,"end_line":10,"summary":"a.py:1 contains checkpoint. a.py:10 is unrelated.","node_id":"fragment"}]
+        with patch.object(model,"call",return_value={"content":"a.py:1 checkpoint","_done_reason":"stop"}) as call:
+            r=synthesize(model,"what checkpoint?","Use code",[("a.py",1,"1 | checkpoint=1")],semantic_hints=hints)
+        self.assertIn("a.py:1 contains checkpoint",call.call_args.args[0][-1]["content"])
+        self.assertNotIn("a.py:10",call.call_args.args[0][-1]["content"])
+        self.assertEqual(r["semantic_hint_nodes_used"],["fragment"])
+
     def test_numeric_invalid_and_unseen_fail_closed(self):
         from numeric_reasoning import evaluate
         for expr in ("14","__import__('os')","2**1000","sum([1]*1000)","1/0"):

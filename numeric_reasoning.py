@@ -49,13 +49,26 @@ def evaluate(expression):
         raise ValueError("require an arithmetic derivation, not a guessed literal")
     return visit(tree.body)
 
-def validate_calculation(answer, visible):
+def validate_calculation(answer, visible, evidence_ids=None):
     m=re.fullmatch(r"\s*CALC:\s*([^\r\n]+)\r?\nEVIDENCE:\s*([^\r\n]+)\s*",answer)
     if not m:
         raise ValueError("expected CALC and EVIDENCE lines")
     expression=m.group(1).strip()
     refs=set()
     evidence=m.group(2)
+    # Resolve only exact IDs explicitly printed beside source lines. Unknown
+    # IDs and bare numbers are errors, never guessed coordinates.
+    if evidence_ids:
+        tokens=re.split(r"[,;]\s*",evidence)
+        translated=[]
+        for token in tokens:
+            token=token.strip()
+            if re.fullmatch(r"E[0-9]+",token):
+                if token not in evidence_ids:
+                    raise ValueError("unknown evidence ID")
+                token=evidence_ids[token]
+            translated.append(token)
+        evidence=", ".join(translated)
     for c in _CITE.finditer(evidence):
         lo,hi=int(c.group(2)),int(c.group(3) or c.group(2))
         if not 1<=lo<=hi or hi-lo>=100:

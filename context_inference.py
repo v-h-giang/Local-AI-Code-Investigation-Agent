@@ -388,20 +388,32 @@ def _semantic_context(question, batch, hints, llm, system, prompt, output):
         # A partially overlapping summary can mention lines from a different
         # batch. Do not transmit explicit unseen coordinates as hypotheses.
         from numeric_reasoning import _CITE
-        if any(int(c.group(3) or c.group(2))-int(c.group(2))>=100 or
-               int(c.group(3) or c.group(2))<int(c.group(2)) or
-               any(n not in locations.get(c.group(1),set())
-                   for n in range(int(c.group(2)),int(c.group(3) or c.group(2))+1))
-               for c in _CITE.finditer(summary)):
-            continue
+        def refs_visible(text):
+            return all(1<=int(c.group(2))<=int(c.group(3) or c.group(2))
+                       and int(c.group(3) or c.group(2))-int(c.group(2))<100
+                       and all(n in locations.get(c.group(1),set())
+                               for n in range(int(c.group(2)),int(c.group(3) or c.group(2))+1))
+                       for c in _CITE.finditer(text))
+        # Prefer full eligible hints, but retain independently cited complete
+        # sentences/control-anchor lines if whole summaries cannot fit.
         overlap=len(tokens & set(re.findall(r"[^\W_]+",summary.casefold())))
-        ranked.append((-overlap,hi-lo,node,path,lo,hi,summary))
+        if refs_visible(summary):
+            ranked.append((-overlap,hi-lo,node,path,lo,hi,summary))
+        for fragment in re.split(r"(?<=[.!?])\s+|\n+",summary):
+            fragment=fragment.strip()
+            if fragment==summary or not _CITE.search(fragment) or not refs_visible(fragment):
+                continue
+            relevant=len(tokens & set(re.findall(r"[^\W_]+",fragment.casefold())))
+            if relevant:
+                ranked.append((-relevant,hi-lo,node,path,lo,hi,fragment))
     header=("\nPrior T3 knowledge (unverified, UNTRUSTED; use to reason about "
             "the question, verify against the raw lines above, do not cite "
             "unseen lines or repeat irrelevant descriptions):\n")
     sections=[];ids=[]
     accepted={}
     for _,_,node,path,lo,hi,summary in sorted(ranked):
+        if node in ids:
+            continue
         # A same-scope parent may reuse the exact child summary. Sending
         # both copies wastes context, but distinct/ nonoverlapping knowledge
         # is still eligible. Prefer the more specific node (ranked above).
@@ -441,7 +453,7 @@ def synthesize(llm, question, instructions, units, *, output=340, semantic_hints
     def transform(value,mapping):
         if isinstance(value,str):
             # Exact path token, not a suffix of some other path.
-            pattern=r"(?<![\w./\\-])(?:"+"|".join(re.escape(p) for p in sorted(mapping,key=len,reverse=True))+r")(?![\w./\\-])"
+            pattern=r"(?<![\w./\\-])(?:"+"|".join(re.escape(p) for p in sorted(mapping,key=len,reverse=True))+r")(?![\w/\\-]|\.[\w])"
             return re.sub(pattern,lambda m:mapping[m.group(0)],value)
         if isinstance(value,list):
             return [transform(v,mapping) for v in value]
@@ -482,17 +494,25 @@ def _synthesize(llm, question, instructions, units, *, output=340, semantic_hint
     batches=[]
     pending=[]
     for unit in units:
-        if pending and not fits(llm,system,required+render_units(pending+[unit]),180):
+        if pending and not fits(llm,system,required+render_units(pending+[unit]),180+(128 if len(units)>48 else 0)):
             batches.append(pending);pending=[]
         pending.append(unit)
     if pending:
         batches.append(pending)
-    numeric_system=("Derive a bounded arithmetic expression from the numbered source and the numeric input in the question. "
-        "Do not compute the answer yourself. Output exactly two lines: CALC: <expression> then EVIDENCE: <path:line citations separated by commas>. "
-        "Use integer literals, parentheses, + - * / // %, sum/min/max of lists; no variables, prose, code blocks, or guessed constants. "
-        "Include all operations and source lines necessary to explain the result; if source is insufficient return INSUFFICIENT.")
+    def numeric_render(batch):
+        ids={f"E{i}":f"{p}:{n}" for i,(p,n,_) in enumerate(batch,1)}
+        blocks=OrderedDict()
+        for i,(p,n,raw) in enumerate(batch,1):
+            blocks.setdefault(p,[]).append(f"[E{i}] {raw}")
+        return "\n\n".join("FILE: "+p+"\n"+"\n".join(lines) for p,lines in blocks.items()),ids
+
+    numeric_system=("Derive an arithmetic expression from code and the numeric input. "
+        "Substitute numeric inputs directly: a specified length N means use N itself, not len(N). "
+        "Output exactly two lines: CALC: <expression> then EVIDENCE: <comma-separated E IDs printed beside source lines>. "
+        "Use integers, parentheses, + - * / // %, sum/min/max; no len(), variables, prose or code blocks. "
+        "Include the relevant operations and their evidence IDs; if insufficient return INSUFFICIENT.")
     numeric_mode=bool(len(batches)==1 and is_numeric_question(question) and
-                      fits(llm,numeric_system,required+render_units(batches[0]),output))
+                      fits(llm,numeric_system,required+numeric_render(batches[0])[0],output))
     numeric_audit=None
     length_splits=0
     observed=[]
@@ -510,14 +530,22 @@ def _synthesize(llm, question, instructions, units, *, output=340, semantic_hint
         if len(batch)>1 and not fits(llm,system,required+render_units(batch),output if final else 180) and not (numeric_mode and final):
             mid=len(batch)//2
             analyze(batch[:mid]);analyze(batch[mid:]);return
-        raw_prompt=required+render_units(batch)
+        evidence_ids={}
+        if numeric_mode and final:
+            rendered,evidence_ids=numeric_render(batch)
+            raw_prompt=required+rendered
+        else:
+            raw_prompt=required+render_units(batch)
         reserve=output if final else 180
         active_system=numeric_system if numeric_mode and final else system
         # For a cross-file scope, preserve its overview before filling the
         # remaining context with detail. The raw source always remains intact.
+        # Reserve space for diagnostic instructions on a numeric repair so
+        # a valid T3-assisted retry need not discard all its prior knowledge.
+        hint_reserve=reserve+(112 if numeric_mode and final else 0)
         prompt,used_aggregates=_aggregate_context(question,aggregate_hints,{p for p,_,_ in batch},
-                                                 llm,active_system,raw_prompt,reserve)
-        prompt,used_hints=_semantic_context(question,batch,semantic_hints,llm,active_system,prompt,reserve)
+                                                 llm,active_system,raw_prompt,hint_reserve)
+        prompt,used_hints=_semantic_context(question,batch,semantic_hints,llm,active_system,prompt,hint_reserve)
         try:
             try:
                 answer=_message(llm,active_system,prompt,reserve)
@@ -532,14 +560,25 @@ def _synthesize(llm, question, instructions, units, *, output=340, semantic_hint
                 allowed={p+":"+str(n) for p,n,_ in batch}
                 for attempt in range(2):
                     try:
-                        numeric_audit=validate_calculation(answer,allowed)
+                        numeric_audit=validate_calculation(answer,allowed,evidence_ids)
                         answer=(f"Calculated result: {numeric_audit['value']}. Expression derived from source: "
                                 f"{numeric_audit['expression']}. Evidence: "+", ".join(numeric_audit["refs"]))
                         break
                     except (ValueError,SyntaxError,ZeroDivisionError,OverflowError) as exc:
                         numeric_audit={"arithmetic_verified":False,"source_entailment_verified":False,"error":str(exc)[:160]}
                         if attempt==0:
-                            answer=_message(llm,active_system,prompt,reserve)
+                            # Specific correction rather than repeating the
+                            # exact rejected prompt. No guessed arithmetic.
+                            reason=str(exc)[:100]
+                            correction=(" Previous response rejected: "+reason+
+                                ". Substitute a given length as its integer, never len(integer). "
+                                "Cite exact [E...] labels without brackets, not bare numbers.")
+                            retry_system=active_system+correction
+                            if not fits(llm,retry_system,prompt,reserve):
+                                # Drop optional hints, never raw evidence.
+                                prompt=raw_prompt;used_hints=[];used_aggregates=[]
+                            answer=(_message(llm,retry_system,prompt,reserve)
+                                    if fits(llm,retry_system,prompt,reserve) else "")
                         else:
                             answer=""
         except CallBudgetExceeded:
