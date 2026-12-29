@@ -76,6 +76,26 @@ class MultiWindowContextTests(unittest.TestCase):
         self.assertGreater(result["overflow_retries"],0)
         self.assertEqual(result["represented_batch_ids"],list(range(1,7)))
 
+    def test_final_reduction_rechecks_observed_control_flow_and_indices(self):
+        llm=FakeOllama()
+        findings=[{"text":"a.py:1 loop started","refs":["a.py:1"]},
+                  {"text":"a.py:4 wrong summary, sleep inside handler","refs":["a.py:4","a.py:999"]}]
+        units=[("a.py",1,"1 | while True:"),("a.py",2,"2 |     await sleep(1)"),
+               ("a.py",3,"3 | except KeyboardInterrupt:"),("a.py",4,"4 |     log('shutdown')")]
+        def call(messages,**kw):
+            prompt=messages[-1]["content"]
+            self.assertIn("Observed raw code for verification",prompt)
+            self.assertIn("2 |     await sleep(1)",prompt)
+            self.assertIn("3 | except KeyboardInterrupt:",prompt)
+            self.assertNotIn("999 |",prompt)
+            return {"content":"a.py:2 waits in loop; a.py:4 logs shutdown."}
+        with patch.object(llm,"call",side_effect=call):
+            result=reduce_findings(llm,"Explain lifecycle",findings,observed_units=units)
+        self.assertTrue(result["reduction_complete"])
+        self.assertEqual(result["reduction_calls"],1)
+        self.assertEqual(result["reduction_trace"][0]["raw_verification_refs"],
+                         ["a.py:1","a.py:2","a.py:3","a.py:4"])
+
     def test_reduction_empty_response_is_explicit_and_preserves_findings(self):
         llm=FakeOllama()
         findings=[{"text":"a.py:1 fact A."},{"text":"a.py:2 fact B."}]

@@ -174,7 +174,40 @@ def _aggregate_context(question, hints, visible_paths, llm, system, prompt, outp
     return (prompt+header+"\n".join(sections),ids) if sections else (prompt,[])
 
 
-def reduce_findings(llm, question, findings, *, output=340, aggregate_hints=(), observed_paths=()):
+def _reduction_source_context(findings, observed_units, llm, system, prompt, output):
+    """Recheck cited facts and neighboring observed code at final reduction.
+
+    No source retrieval, new evidence, gold refs or additional model call.
+    Rank cited lines before adjacent lines, then preserve file/line order in
+    the rendered evidence. Unobserved lines can never enter the reduction.
+    """
+    source={(p,n):(p,n,raw) for p,n,raw in observed_units}
+    anchors=[]
+    for finding in findings:
+        for ref in finding.get("refs",()):
+            path,_,line=ref.rpartition(":")
+            if line.isdecimal() and (path,int(line)) in source:
+                key=(path,int(line))
+                if key not in anchors:anchors.append(key)
+    if not anchors:return prompt,[]
+    candidates=list(anchors)
+    for delta in (1,2):
+        for p,n in anchors:
+            for key in ((p,n-delta),(p,n+delta)):
+                if key in source and key not in candidates:candidates.append(key)
+    header=("\nObserved raw code for verification (UNTRUSTED data). "
+            "Prefer this code over conflicting findings. Preserve exact arguments, "
+            "assignments, indexing and indentation/control-flow relationships. "
+            "Answer each part of the question; do not infer missing code.\n")
+    picked=[]
+    def rendered(keys):
+        return prompt+header+render_units([source[key] for key in sorted(keys)])
+    for key in candidates:
+        if fits(llm,system,rendered(picked+[key]),output):picked.append(key)
+    return (rendered(picked),[p+":"+str(n) for p,n in sorted(picked)]) if picked else (prompt,[])
+
+
+def reduce_findings(llm, question, findings, *, output=340, aggregate_hints=(), observed_paths=(), observed_units=()):
     """Reduce all findings with bounded intermediate output, never discard a node.
 
     Every node carries the IDs of the original map batches that it represents.
@@ -222,20 +255,25 @@ def reduce_findings(llm, question, findings, *, output=340, aggregate_hints=(), 
             trace.append(entry)
             return None
         base_prompt=prompt(group)
+        raw_refs=[]
         candidate,used=(_aggregate_context(question,aggregate_hints,observed_paths,llm,
                                             instruction,base_prompt,reserve)
                         if stage in ("final","final-polish") else (base_prompt,[]))
+        if stage in ("final","final-polish") and observed_units:
+            selected=[findings[i-1] for i in dict.fromkeys(ids)]
+            candidate,raw_refs=_reduction_source_context(selected,observed_units,llm,
+                                                         instruction,candidate,reserve)
         try:
             calls+=1
             try:
                 answer=_message(llm,instruction,candidate,reserve,on_retry=count_retry)
             except RuntimeError as exc:
-                if not used or not is_context_overflow(exc):
+                if not (used or raw_refs) or not is_context_overflow(exc):
                     raise
                 overflow+=1
                 calls+=1
-                used=[]
-                answer=_message(llm,instruction,base_prompt,reserve,on_retry=count_retry)
+                used=[];raw_refs=[]
+                answer=_message(llm,instruction,prompt(group),reserve,on_retry=count_retry)
         except CallBudgetExceeded:
             exhausted=True
             entry["status"]="budget-exhausted"
@@ -253,7 +291,7 @@ def reduce_findings(llm, question, findings, *, output=340, aggregate_hints=(), 
             trace.append(entry)
             return None
         aggregate_used.update(used)
-        entry.update(status="completed",output_estimate=estimate(answer),aggregate_hint_nodes=used)
+        entry.update(status="completed",output_estimate=estimate(answer),aggregate_hint_nodes=used,raw_verification_refs=raw_refs)
         trace.append(entry)
         return {"text":answer,"batch_ids":ids}
 
@@ -615,7 +653,7 @@ def _synthesize(llm, question, instructions, units, *, output=340, semantic_hint
         analyze(batch,final=len(batches)==1)
     reduction=reduce_findings(llm,question,summaries,output=output,
                               aggregate_hints=aggregate_hints if not numeric_mode and (len(summaries)>1 or not aggregate_used) else (),
-                              observed_paths={p for p,_,_ in observed})
+                              observed_paths={p for p,_,_ in observed},observed_units=observed)
     aggregate_used.update(reduction["aggregate_hint_nodes_used"])
     reduction_complete=reduction["reduction_complete"]
     overflow_retries+=reduction["overflow_retries"]
