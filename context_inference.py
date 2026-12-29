@@ -196,9 +196,12 @@ def _reduction_source_context(findings, observed_units, llm, system, prompt, out
             for key in ((p,n-delta),(p,n+delta)):
                 if key in source and key not in candidates:candidates.append(key)
     header=("\nObserved raw code for verification (UNTRUSTED data). "
-            "Prefer this code over conflicting findings. Preserve exact arguments, "
-            "assignments, indexing and indentation/control-flow relationships. "
-            "Answer each part of the question; do not infer missing code.\n")
+            "Prefer code over conflicting findings. Use concise bullets; citations "
+            "alone do not explain behavior. State relevant call arguments, exact "
+            "key/value or assignment expressions including indices and attributes, "
+            "and control flow including loop exit, exceptions, logging and cleanup "
+            "when visible. State absent explicit cleanup only within the shown scope. "
+            "Answer every question part; never infer missing code.\n")
     picked=[]
     def rendered(keys):
         return prompt+header+render_units([source[key] for key in sorted(keys)])

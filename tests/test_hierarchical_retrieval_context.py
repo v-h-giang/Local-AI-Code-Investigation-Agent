@@ -85,6 +85,9 @@ class MultiWindowContextTests(unittest.TestCase):
         def call(messages,**kw):
             prompt=messages[-1]["content"]
             self.assertIn("Observed raw code for verification",prompt)
+            self.assertIn("citations alone do not explain behavior",prompt)
+            self.assertIn("indices and attributes",prompt)
+            self.assertIn("exceptions, logging and cleanup",prompt)
             self.assertIn("2 |     await sleep(1)",prompt)
             self.assertIn("3 | except KeyboardInterrupt:",prompt)
             self.assertNotIn("999 |",prompt)
