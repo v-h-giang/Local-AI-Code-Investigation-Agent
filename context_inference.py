@@ -12,6 +12,30 @@ NUMBERED = re.compile(r"^\s*(\d+) \| ")
 REF = re.compile(r"(?<!\w)([\w./\\-]+\.[A-Za-z0-9]+:\d+)\b")
 
 
+# A citation range is one unit: do not silently certify only its first line
+# when it is reversed, oversized, or crosses an unobserved source gap.
+CITATION_SPAN = re.compile(
+    r"(?<![\w./\\-])([\w./\\-]+\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?(?![\w-])")
+MAX_CITATION_LINES = 100
+
+
+def observed_citation_refs(text, allowed):
+    """Return exact, fully observed line references, in citation order."""
+    allowed = set(allowed)
+    refs = []
+    for m in CITATION_SPAN.finditer(text):
+        path, first, last = m.groups()
+        if len(first) > 9 or (last and len(last) > 9):
+            continue
+        lo, hi = int(first), int(last or first)
+        if lo < 1 or hi < lo or hi - lo >= MAX_CITATION_LINES:
+            continue
+        span = [f"{path}:{line}" for line in range(lo, hi + 1)]
+        if all(ref in allowed for ref in span):
+            refs.extend(span)
+    return list(dict.fromkeys(refs))
+
+
 def is_context_overflow(exc):
     text = str(exc).lower()
     return ("http 400" in text and
@@ -190,11 +214,26 @@ def _reduction_source_context(findings, observed_units, llm, system, prompt, out
                 key=(path,int(line))
                 if key not in anchors:anchors.append(key)
     if not anchors:return prompt,[]
+    # Cite every validated line of a range, then restore a small contiguous
+    # neighborhood. A statement introducing a loop or the cleanup after a
+    # handler may be separated from the anchor by comments/blank lines.
+    # Do not jump across a gap in observed source or fetch new lines.
     candidates=list(anchors)
-    for delta in (1,2):
-        for p,n in anchors:
-            for key in ((p,n-delta),(p,n+delta)):
-                if key in source and key not in candidates:candidates.append(key)
+    neighbors={}
+    for p,n in anchors:
+        for direction in (-1,1):
+            for delta in range(1,5):
+                key=(p,n+direction*delta)
+                if key not in source:
+                    break
+                if key not in anchors:
+                    neighbors[key]=min(delta,neighbors.get(key,delta))
+    def neighbor_rank(key):
+        # Actual statements precede blank/comment-only context when tight.
+        raw=NUMBERED.sub("",source[key][2],count=1).strip()
+        return (not raw or raw.startswith(("#","//","!","--")),
+                neighbors[key],key)
+    candidates.extend(sorted(neighbors,key=neighbor_rank))
     header=("\nObserved raw code for verification (UNTRUSTED data). "
             "Prefer code over conflicting findings. Use concise bullets; citations "
             "alone do not explain behavior. State relevant call arguments, exact "
@@ -259,11 +298,15 @@ def reduce_findings(llm, question, findings, *, output=340, aggregate_hints=(), 
             return None
         base_prompt=prompt(group)
         raw_refs=[]
+        anchor_refs=[]
         candidate,used=(_aggregate_context(question,aggregate_hints,observed_paths,llm,
                                             instruction,base_prompt,reserve)
                         if stage in ("final","final-polish") else (base_prompt,[]))
         if stage in ("final","final-polish") and observed_units:
             selected=[findings[i-1] for i in dict.fromkeys(ids)]
+            allowed={f"{p}:{n}" for p,n,_ in observed_units}
+            anchor_refs=list(dict.fromkeys(ref for row in selected
+                                          for ref in row.get("refs",()) if ref in allowed))
             candidate,raw_refs=_reduction_source_context(selected,observed_units,llm,
                                                          instruction,candidate,reserve)
         try:
@@ -294,7 +337,9 @@ def reduce_findings(llm, question, findings, *, output=340, aggregate_hints=(), 
             trace.append(entry)
             return None
         aggregate_used.update(used)
-        entry.update(status="completed",output_estimate=estimate(answer),aggregate_hint_nodes=used,raw_verification_refs=raw_refs)
+        entry.update(status="completed",output_estimate=estimate(answer),aggregate_hint_nodes=used,
+                     raw_verification_refs=raw_refs,raw_verification_anchor_refs=anchor_refs,
+                     raw_verification_omitted_anchor_refs=[ref for ref in anchor_refs if ref not in raw_refs])
         trace.append(entry)
         return {"text":answer,"batch_ids":ids}
 
@@ -651,7 +696,7 @@ def _synthesize(llm, question, instructions, units, *, output=340, semantic_hint
             hint_nodes.update(used_hints)
             hint_batches+=1
         # Preserve the model text for audit, but never certify invented refs.
-        summaries.append({"text":answer,"refs":sorted(allowed.intersection(REF.findall(answer)))})
+        summaries.append({"text":answer,"refs":observed_citation_refs(answer,allowed)})
     for batch in batches:
         analyze(batch,final=len(batches)==1)
     reduction=reduce_findings(llm,question,summaries,output=output,
@@ -667,7 +712,7 @@ def _synthesize(llm, question, instructions, units, *, output=340, semantic_hint
     if partial:
         text=("Kết quả phân tích chưa đầy đủ; xem thông tin context và các vùng chưa xử lý.\n\n"+text)
     # Only literal citations in final prose that were visible in a source call.
-    cited=list(dict.fromkeys(ref for ref in REF.findall(text) if ref in set(visible)))
+    cited=observed_citation_refs(text,visible)
     return {"answer":text,"visible_refs":visible,"source_citations":cited,
             "source_batches":len(summaries),"source_lines_planned":len(units),
             "source_lines_analyzed":len(observed),
