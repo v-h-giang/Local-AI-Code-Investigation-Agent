@@ -2,6 +2,7 @@
 from __future__ import annotations
 from contextlib import closing
 import json
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -95,6 +96,20 @@ def run(cmd,filename,env=None,check=True):
             return p.returncode
         finally:kill(p)
 
+def acceptance_command(conf,base,out):
+    if conf.get("warm_sha256"):
+        seed=base/"warm-seed.zip"
+        if hashlib.sha256(seed.read_bytes()).hexdigest()!=conf["warm_sha256"]:
+            raise ValueError("Warm archive SHA256 mismatch")
+        cmd=["python3.11",str(base/"app/scripts/t07/replay_reasoning.py"),str(seed),
+             "--out",str(out/"acceptance"),"--agent-commit",conf["commit"],
+             "--batch",str(conf["batch"]),"--cases","A1","A2","B1","W1","W2"]
+    else:
+        cmd=["python3.11",str(base/"app/scripts/t07/accept.py"),"--out",str(out/"acceptance"),
+             "--worker-source",str(base/"worker.py"),"--agent-commit",conf["commit"],
+             "--batch",str(conf["batch"]),"--low-memory","--rounds","5","--cases",*conf["cases"]]
+    return cmd
+
 def main():
     OUT.mkdir(exist_ok=True,parents=True);RUNTIME.mkdir(exist_ok=True)
     shutil.copyfile(BASE/"input-provenance.json",OUT/"input-provenance.json")
@@ -127,9 +142,8 @@ def main():
         stage("pull-model")
         run([str(ollama),"pull",MODEL],"pull.log",env)
         stage("test")
-        rc=run(["python3.11",str(BASE/"app/scripts/t07/accept.py"),"--out",str(OUT/"acceptance"),
-              "--worker-source",str(BASE/"worker.py"),"--agent-commit",CONF["commit"],
-              "--batch",str(CONF["batch"]),"--low-memory","--rounds","5","--cases",*CONF["cases"]],"acceptance.log",env,check=False)
+        cmd=acceptance_command(CONF,BASE,OUT)
+        rc=run(cmd,"acceptance.log",env,check=False)
         STATUS["status"]="awaiting_semantic_review" if rc==0 else "incomplete"
     except BaseException as e:
         STATUS.update(status="error_or_interrupted",failed_stage=STATUS["stage"],error_type=type(e).__name__,error=str(e)[:180])

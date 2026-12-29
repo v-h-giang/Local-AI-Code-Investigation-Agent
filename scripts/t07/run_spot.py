@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import sys
 import time
+import tempfile
 import uuid
 from urllib import request
 from zipfile import ZipFile,ZIP_DEFLATED,BadZipFile
@@ -65,24 +66,45 @@ def offers(ec2,types,limit,subnet=None,min_vcpus=8):
                 timestamp=r["Timestamp"].isoformat(),subnet=s["SubnetId"],vpc=s["VpcId"]))
     return sorted(result,key=lambda x:(x["price"],-x["memory"],x["type"],x["az"]))
 
-def build_bundle(repo,worker_path):
+def load_warm_archive(path):
+    """Validate archive and restore fixture copies locally before any spend."""
+    sys.path.insert(0,str(ROOT))
+    from scripts.t07.replay_reasoning import prepare_archive,restore_case
+    if path.stat().st_size>50_000_000:
+        raise ValueError("Warm archive exceeds 50 MB")
+    raw=path.read_bytes()
+    with ZipFile(io.BytesIO(raw)) as z:
+        if sum(x.file_size for x in z.infolist())>100_000_000 or z.testzip() is not None:
+            raise ValueError("Warm archive oversized or corrupt")
+        prior,reports=prepare_archive(z)
+        with tempfile.TemporaryDirectory(prefix="t10-warm-preflight-") as tmp:
+            for v,row in reports.items():
+                restore_case(z,Path(tmp),v,row)
+        return raw,reports["worker"]["source"][WORKER].encode(),prior["agent_commit"]
+
+def build_bundle(repo,worker_path,warm_archive=None):
     commit=subprocess.check_output(["git","rev-parse","HEAD"],cwd=repo,text=True).strip()
     if not re.fullmatch("[0-9a-f]{40}",commit):raise RuntimeError("Cannot resolve app commit")
     if commit!=BASE and subprocess.run(["git","merge-base","--is-ancestor",BASE,commit],cwd=repo,capture_output=True).returncode:
         raise RuntimeError("Repository does not contain T07 base ae2401b; git fetch/pull first")
     tracked=subprocess.check_output(["git","archive","--format=zip","--prefix=app/",commit],cwd=repo)
-    if worker_path:worker=Path(worker_path).read_bytes()
+    seed=None;seed_commit=None
+    if warm_archive:
+        seed,worker,seed_commit=load_warm_archive(warm_archive)
+    elif worker_path:worker=Path(worker_path).read_bytes()
     else:
         with request.urlopen(f"https://raw.githubusercontent.com/microsoft/agent-framework/{MS}/{WORKER}",timeout=45) as f:worker=f.read(500000)
     if hashlib.sha256(worker).hexdigest()!=WORKER_HASH:raise RuntimeError("Pinned Microsoft fixture hash mismatch")
     out=io.BytesIO()
-    harness=("accept.py","cloud.py","reasoning.py")
+    harness=("accept.py","cloud.py","reasoning.py")+(("replay_reasoning.py",) if seed is not None else ())
     # Package scripts from the committed revision as well as app modules.
     # Avoid silently testing a mixed revision after a local edit.
     with ZipFile(io.BytesIO(tracked)) as source:
         scripts={n:source.read("app/scripts/t07/"+n) for n in harness}
     prov=dict(commit=commit,ms_commit=MS,worker_sha256=WORKER_HASH,
               harness={n:hashlib.sha256(b).hexdigest() for n,b in scripts.items()})
+    if seed is not None:
+        prov.update(mode="warm_replay",archive_sha256=hashlib.sha256(seed).hexdigest(),archive_commit=seed_commit)
     with ZipFile(io.BytesIO(tracked)) as src,ZipFile(out,"w",ZIP_DEFLATED) as z:
         for x in src.infolist():
             path=Path(x.filename)
@@ -90,7 +112,9 @@ def build_bundle(repo,worker_path):
             if (len(path.parts)==2 and path.suffix in (".py",".json") and not path.name.startswith(".")) or x.filename=="app/scripts/semantic_knowledge_probe.py":
                 z.writestr(x.filename,src.read(x))
         for name,data in scripts.items():z.writestr("app/scripts/t07/"+name,data)
-        z.writestr("worker.py",worker);z.writestr("input-provenance.json",json.dumps(prov,indent=2))
+        z.writestr("worker.py",worker)
+        if seed is not None:z.writestr("warm-seed.zip",seed)
+        z.writestr("input-provenance.json",json.dumps(prov,indent=2))
     return commit,out.getvalue(),prov
 
 def user_data(cfg,in_url,log_url):
@@ -170,7 +194,7 @@ def pull(s3,s,root):
         tmp.replace(p);s["downloaded"][key]=h["ETag"];print("Saved",p,h["ContentLength"],flush=True)
     return (root/"final.zip").is_file()
 
-def inspect_final(root,requested=None):
+def inspect_final(root,requested=None,warm_sha=None):
     """Downloading a final archive is not evidence of a successful test."""
     result={"archive_downloaded":(root/"final.zip").is_file(),"structural_pass":False,
             "semantic_review":"not_run","status":"no_final_archive"}
@@ -205,13 +229,27 @@ def inspect_final(root,requested=None):
                         any(r.get("structural_pass") is not True for r in rows) or
                         not probe.get("checks") or any(v is not True for v in probe["checks"].values())):
                     raise ValueError("T10 reasoning evidence missing or incomplete")
+            if warm_sha is not None:
+                prov=json.loads(z.read("input-provenance.json"))
+                if (names!=["reasoning"] or summary.get("mode")!="warm_replay" or
+                    probe.get("mode")!="warm_replay" or prov.get("mode")!="warm_replay" or
+                    any(x.get("archive_sha256")!=warm_sha for x in (summary,probe,prov)) or
+                    summary.get("agent_commit")!=prov.get("commit") or
+                    probe.get("agent_commit")!=prov.get("commit") or
+                    summary.get("archive_commit")!=prov.get("archive_commit") or
+                    probe.get("archive_commit")!=prov.get("archive_commit") or
+                    any(r.get("navigation_calls")!=0 for r in rows)):
+                    raise ValueError("Warm replay provenance or navigation evidence mismatch")
+                result.update(mode="warm_replay",archive_sha256=warm_sha)
+            elif summary.get("mode")=="warm_replay":
+                raise ValueError("Warm archive cannot prove cold acceptance")
             result.update(structural_pass=True,semantic_review="pending",status="awaiting_semantic_review",cases=cases)
     except (OSError,ValueError,KeyError,TypeError,AttributeError,BadZipFile) as e:
         result["error"]=str(e)[:180]
     return result
 
 def record_final(root,s):
-    result=inspect_final(root,s.get("cases"));s["test_result"]=result
+    result=inspect_final(root,s.get("cases"),s.get("warm_sha256"));s["test_result"]=result
     print("Artifact",result["archive_downloaded"],"test_status",result["status"],
           "structural_pass",result["structural_pass"],"semantic_review",result["semantic_review"],flush=True)
     if result.get("error"):print("Test error",result["error"],flush=True)
@@ -246,10 +284,11 @@ def launch(a,ec2,ssm,s3,account):
     for r in rows[:8]:print(r)
     print(f"Configured compute cap estimate ${a.max_price*a.max_minutes/60:.2f}, plus EBS/IP/S3/transfer and teardown time.")
     if not a.launch:print("Preview only. Add --launch to create billable resources.");return 0
-    commit,blob,prov=build_bundle(a.repo,a.worker_source)
+    warm=getattr(a,"warm_archive",None)
+    commit,blob,prov=build_bundle(a.repo,a.worker_source,warm)
     run=uuid.uuid4().hex;root=a.out.resolve()/("t07-"+run[:12]);root.mkdir(parents=True);path=root/"aws-state.json"
     s=dict(run=run,profile=a.profile,region=a.region,account=account,bucket="t07-accept-"+run,bucket_created=False,bucket_deleted=False,
-          ids=[],groups=[],downloaded={},commit=commit,uncertain=False,minutes=a.max_minutes,max_price=a.max_price,cases=a.cases);state_write(path,s)
+          ids=[],groups=[],downloaded={},commit=commit,uncertain=False,minutes=a.max_minutes,max_price=a.max_price,cases=a.cases,warm_sha256=prov.get("archive_sha256"));state_write(path,s)
     print("Recovery file:",path,flush=True);final=False;terminated=False
     try:
         ami=ssm.get_parameter(Name="/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64")["Parameter"]["Value"]
@@ -263,7 +302,7 @@ def launch(a,ec2,ssm,s3,account):
         s3.delete_object(Bucket=s["bucket"],Key="probe")
         state_write(root/"input-provenance.json",prov)
         cfg=dict(minutes=a.max_minutes,commit=commit,input_sha256=hashlib.sha256(blob).hexdigest(),
-                 batch=a.batch,cases=a.cases,checkpoint_put=sign("put_object","checkpoint.zip"),final_put=sign("put_object","final.zip"))
+                 batch=a.batch,cases=a.cases,warm_sha256=prov.get("archive_sha256"),checkpoint_put=sign("put_object","checkpoint.zip"),final_put=sign("put_object","final.zip"))
         ud=user_data(cfg,sign("get_object","input.zip"),sign("put_object","bootstrap.log"))
         tags=[{"Key":"Name","Value":"t07-"+run[:12]},{"Key":"T07RunId","Value":run}]
         vpcs={}
@@ -337,9 +376,12 @@ def main():
     p.add_argument("--min-vcpus",type=int,choices=[4,8],default=8,help="4 allows cheaper 16 GiB m-family xlarge Spot when quota is limited")
     p.add_argument("--batch",choices=[64,128,256,512],type=int,default=128)
     p.add_argument("--cases",nargs="+",choices=["multi","sql","worker","reasoning"],default=["multi","sql","worker"])
+    p.add_argument("--warm-archive",type=Path,help="Reuse a previous cold T10 final.zip on EC2; no semantic learning")
     p.add_argument("--launch",action="store_true");p.add_argument("--recover",type=Path);p.add_argument("--abort",action="store_true");a=p.parse_args()
     if not 10<=a.max_minutes<=360 or not 0<a.max_price<=2:p.error("Use 10..360 min and price >0 <=2 USD/hour")
     if "reasoning" in a.cases and a.cases!=["reasoning"]:p.error("T10 reasoning must run separately")
+    if a.warm_archive and (a.cases!=["reasoning"] or a.worker_source or a.batch not in (64,128) or a.recover):
+        p.error("--warm-archive requires --cases reasoning, batch 64/128, no --worker-source or --recover")
     if a.recover:return recover(a)
     if a.abort:p.error("--abort requires --recover")
     return launch(a,*clients(a.profile,a.region))

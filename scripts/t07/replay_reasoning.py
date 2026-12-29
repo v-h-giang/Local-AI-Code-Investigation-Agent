@@ -1,12 +1,14 @@
 """Warm T10 probe using a previous locally saved AWS final.zip.
 
-No AWS launch, no learning calls, no modification to the archived database.
+No learning calls, no modification to the archived database. Runs on local
+Ollama or on the isolated AWS Spot worker.
 A new result directory holds copied databases and real-model call traces.
 """
 from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -72,10 +74,11 @@ def main():
     parser.add_argument("--out",type=Path,required=True)
     parser.add_argument("--cases",nargs="+",choices=[r[0] for r in CASES],default=["A1","A2","B1","W1","W2"])
     parser.add_argument("--batch",type=int,choices=[64,128],default=128)
+    parser.add_argument("--agent-commit",help="Exact commit supplied by the AWS git archive")
     args=parser.parse_args()
     if len(set(args.cases))!=len(args.cases):
         parser.error("Duplicate case IDs")
-    out=args.out.resolve();out.mkdir(parents=True,exist_ok=False)
+    out=args.out.resolve()
     llm=TraceModel(out,args.batch,True)
     identity=model_identity(llm)
     if identity!=MODEL+"@"+DIGEST:
@@ -83,7 +86,10 @@ def main():
     with ZipFile(args.archive) as z:
         if z.testzip() is not None:raise ValueError("Archive CRC check failed")
         prior,reports=prepare_archive(z)
-        commit=subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip()
+        commit=args.agent_commit or subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip()
+        if not re.fullmatch(r"[0-9a-f]{40}",commit):
+            raise ValueError("Invalid agent commit")
+        out.mkdir(parents=True,exist_ok=False)
         result={"status":"running","mode":"warm_replay","agent_commit":commit,
                 "archive_sha256":hashlib.sha256(args.archive.read_bytes()).hexdigest(),
                 "archive_commit":prior["agent_commit"],"model_identity":identity,
@@ -97,10 +103,27 @@ def main():
             row=run_pair(out,llm,tree,sid,label,q,gold,lines,raw_first=label in ("A1","B1","W2"))
             result["questions"].append(row)
             atomic_json(out/"reasoning.json",result)
-        result["structural_pass"]=len(result["questions"])==len(args.cases) and all(r["structural_pass"] for r in result["questions"])
+        rows=result["questions"]
+        full=args.cases==[r[0] for r in CASES]
+        checks={"archive_validated":True,"all_requested_questions":len(rows)==len(args.cases),
+                "all_question_checks":all(r["structural_pass"] for r in rows),
+                "zero_navigation_calls":all(r["navigation_calls"]==0 for r in rows)}
+        if full:
+            checks["cross_file_aggregate_used"]=any(r["arms"]["t3"]["aggregate_hint_nodes_used"]
+                                                     for r in rows if r["id"] in ("A1","A2","B1"))
+        result["checks"]=checks
+        result["structural_pass"]=all(checks.values())
         result["calls"]=llm.calls_used
         result["status"]="awaiting_semantic_review" if result["structural_pass"] else "incomplete_or_failed"
         atomic_json(out/"reasoning.json",result)
+        # A selected subset can be useful locally, but is never a full T10
+        # acceptance archive. Only the complete five-case replay is eligible.
+        if full:
+            atomic_json(out/"summary.json",{"status":result["status"],"requested":["reasoning"],
+                "cases":{"reasoning":result["structural_pass"]},"structural_pass":result["structural_pass"],
+                "mode":"warm_replay","agent_commit":commit,"archive_sha256":result["archive_sha256"],
+                "archive_commit":result["archive_commit"],"model_identity":identity,
+                "ctx":2048,"batch":args.batch,"calls":llm.calls_used,"semantic_grade":None})
         print("Warm replay:",result["status"],"calls",llm.calls_used,"out",out,flush=True)
         return 0 if result["structural_pass"] else 2
 

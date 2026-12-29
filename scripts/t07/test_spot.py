@@ -88,6 +88,51 @@ class Tests(unittest.TestCase):
             self.assertTrue(s.inspect_final(root,["reasoning"])["structural_pass"])
             self.assertFalse(s.inspect_final(root,["worker"])["structural_pass"])
 
+    def test_warm_archive_requires_matching_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);digest="a"*64;commit="b"*40;prior="c"*40
+            meta={"mode":"warm_replay","archive_sha256":digest,"agent_commit":commit,"archive_commit":prior}
+            write_archive(root,summary={**meta,"status":"awaiting_semantic_review","structural_pass":True,"requested":["reasoning"],"cases":{"reasoning":True}})
+            with ZipFile(root/"final.zip","a") as z:
+                z.writestr("acceptance/reasoning.json",json.dumps({**meta,"structural_pass":True,"checks":{"all":True},
+                    "questions":[{"id":q,"structural_pass":True,"navigation_calls":0} for q in ("A1","A2","B1","W1","W2")]}))
+                z.writestr("input-provenance.json",json.dumps({**meta,"commit":commit}))
+            self.assertTrue(s.inspect_final(root,["reasoning"],digest)["structural_pass"])
+            self.assertFalse(s.inspect_final(root,["reasoning"],"f"*64)["structural_pass"])
+            self.assertFalse(s.inspect_final(root,["reasoning"])["structural_pass"])
+
+    def test_warm_bundle_includes_seed_and_committed_replay(self):
+        tracked=BytesIO()
+        with ZipFile(tracked,"w") as z:
+            for name in ("accept.py","cloud.py","reasoning.py","replay_reasoning.py"):
+                z.writestr("app/scripts/t07/"+name,name.encode())
+            z.writestr("app/agent_core.py",b"app")
+        worker=b"fixture";seed=b"archive"
+        import hashlib
+        with patch.object(s.subprocess,"check_output",side_effect=[s.BASE,tracked.getvalue()]),patch.object(s,"WORKER_HASH",hashlib.sha256(worker).hexdigest()),patch.object(s,"load_warm_archive",return_value=(seed,worker,"c"*40)):
+            _,bundle,prov=s.build_bundle(Path("."),None,Path("seed.zip"))
+        with ZipFile(BytesIO(bundle)) as z:
+            self.assertEqual(z.read("warm-seed.zip"),seed)
+            self.assertEqual(z.read("app/scripts/t07/replay_reasoning.py"),b"replay_reasoning.py")
+        self.assertEqual(prov["archive_sha256"],hashlib.sha256(seed).hexdigest())
+
+    def test_cloud_warm_command_never_calls_cold_acceptance(self):
+        spec=importlib.util.spec_from_file_location("t07_cloud",Path(s.__file__).with_name("cloud.py"))
+        cloud=importlib.util.module_from_spec(spec)
+        with patch.object(Path,"read_text",return_value='{"minutes":120}'):
+            spec.loader.exec_module(cloud)
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);seed=base/"warm-seed.zip";seed.write_bytes(b"archive")
+            import hashlib
+            cfg={"commit":"a"*40,"batch":128,"cases":["reasoning"],"warm_sha256":hashlib.sha256(seed.read_bytes()).hexdigest()}
+            cmd=cloud.acceptance_command(cfg,base,base/"results")
+            self.assertTrue(cmd[1].endswith("replay_reasoning.py"))
+            self.assertIn("--agent-commit",cmd)
+            self.assertNotIn("--rounds",cmd)
+            self.assertTrue(cloud.acceptance_command({**cfg,"warm_sha256":None},base,base/"results")[1].endswith("accept.py"))
+            with self.assertRaises(ValueError):
+                cloud.acceptance_command({**cfg,"warm_sha256":"f"*64},base,base/"results")
+
     def test_user_data(self):
         u=s.user_data({"minutes":120,"input_sha256":"a"*64},"https://example.invalid?a=b&c=d","https://example.invalid/log")
         self.assertIn("shutdown -P +120",u);self.assertIn("systemctl poweroff",u);self.assertIn("trap finish EXIT",u)
