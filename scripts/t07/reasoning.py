@@ -56,9 +56,12 @@ def trace_usage(log, label):
             "length_responses":sum(r["response"].get("_done_reason")=="length" for r in done),
             **metrics}
 
-def run_pair(out, llm, tree, sid, label, question, gold, gold_lines, *, raw_first=True):
+def run_pair(out, llm, tree, sid, label, question, gold, gold_lines, *, raw_first=True,
+             candidate_paths=None, max_calls=80):
     repo=tree.store.repo; db=tree.path
-    seed=[WORKER] if label.startswith("W") else ["workflow.py"]
+    seed=([WORKER] if label.startswith("W") else ["workflow.py"]) if candidate_paths is None else list(candidate_paths)
+    if not seed:
+        raise ValueError("At least one initial candidate path is required")
     llm.case=label+":navigation"; start=llm.calls_used
     nav=knowledge_navigation(repo,question,snapshot_id=sid,version_db=db,
             candidate_paths=seed,semantic_llm=llm,semantic_max_calls=0)
@@ -73,7 +76,7 @@ def run_pair(out, llm, tree, sid, label, question, gold, gold_lines, *, raw_firs
          "source_read_errors":errors,"source_guard":guard,"arms":{},"semantic_grade":None}
     for arm in (("raw","t3") if raw_first else ("t3","raw")):
         llm.case=label+":"+arm
-        budget=LocalCallBudget(llm,out/"reasoning-calls"/label/arm,max_calls=80,resume=False)
+        budget=LocalCallBudget(llm,out/"reasoning-calls"/label/arm,max_calls=max_calls,resume=False)
         t=time.monotonic()
         result=synthesize(budget,question,INSTRUCTIONS,units,
             semantic_hints=nav["semantic_hints"] if arm=="t3" else (),
