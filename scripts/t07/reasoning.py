@@ -16,7 +16,7 @@ from scripts.t07.accept import MULTI_SOURCE,WORKER,write_sources,learn_case,db_r
 from semantic_citation_review import extract_references
 from version_citation_guard import audit_version_refs
 
-INSTRUCTIONS="Answer using actual code, explaining the specific behavior asked about. Use exact FILE:line citations."
+INSTRUCTIONS="Answer using actual code, explaining the specific behavior asked about. Use exact source path and line citations."
 NUMBER="What number does run_specialists return for a request of length 4? Explain how the number is computed."
 CASES=[
  ("A1","A","How are both specialists dispatched and their results collected?",
