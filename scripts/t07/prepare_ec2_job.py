@@ -21,6 +21,7 @@ REQUIRED = {
     "scripts/t07/independent_reasoning.py",
     "scripts/semantic_knowledge_probe.py",
     "tests/test_t10_independent_reasoning.py",
+    "tests/test_hierarchical_retrieval_context.py",
     "local_workflow.py",
 }
 # Matches the previously exercised T07 EC2 runtime; no remote LLM endpoint.
@@ -37,6 +38,7 @@ df -h .
 if ! command -v python3.11 >/dev/null; then
     dnf -y install python3.11
 fi
+python3.11 -m unittest discover -s tests -p test_hierarchical_retrieval_context.py -v
 python3.11 -m unittest discover -s tests -p test_t10_independent_reasoning.py -v
 python3.11 scripts/t07/independent_reasoning.py --source-file pinned-source.py --out results/preflight --preflight-only
 if [ "${1:-}" = preflight ]; then exit 0; fi
