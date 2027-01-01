@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from codebase import Repo
 from context_inference import (distinct_windows, source_units, synthesize, request, reduce_findings,
-                               observed_citation_refs, fits)
+                               observed_citation_refs, single_file_verification_leads, fits, _aggregate_context)
 from knowledge_investigation import knowledge_navigation
 from repository_knowledge_tree import RepositoryKnowledgeTree
 from source_versions import SourceVersionStore
@@ -108,6 +108,76 @@ class MultiWindowContextTests(unittest.TestCase):
             "a.py:3-1; a.py:3-5; a.py:1-101; a.py:1-999999999999; "
             "wrong/a.py:1; other.py:1",allowed),["other.py:1"])
         self.assertEqual(observed_citation_refs("a.py:0; a.py:1-; a.py:9",allowed),[])
+
+    def test_single_file_shorthand_is_only_a_bounded_verification_lead(self):
+        refs={"a.py:1","a.py:2","a.py:3","a.py:5"}
+        text="FILE:1-3, FILE:3-5, FILE:3-1, FILE:1-101, FILE:9"
+        self.assertEqual(single_file_verification_leads(text,refs),
+                         ["a.py:1","a.py:2","a.py:3"])
+        self.assertEqual(observed_citation_refs(text,refs),[])
+        self.assertEqual(single_file_verification_leads(text,refs|{"b.py:1"}),[])
+        self.assertEqual(single_file_verification_leads("FILE:1-",refs),[])
+
+    def test_final_reduction_rechecks_shorthand_without_certifying_it(self):
+        llm=FakeOllama()
+        units=[("a.py",n,f"{n} | value_{n}=1") for n in (1,2,3,10,11,12)]
+        findings=[{"text":"a.py:1 first assignment", "refs":["a.py:1"]},
+                  {"text":"FILE:10-11 second assignment", "refs":[],
+                   "verification_leads":["a.py:10","a.py:11","a.py:999"]}]
+        def call(messages,**kw):
+            prompt=messages[-1]["content"]
+            self.assertIn("10 | value_10=1",prompt)
+            self.assertIn("11 | value_11=1",prompt)
+            self.assertNotIn("999 |",prompt)
+            self.assertTrue(fits(llm,messages[0]["content"],prompt,kw["num_predict"]))
+            return {"content":"Confirmed assignments at a.py:1 and a.py:10."}
+        with patch.object(llm,"call",side_effect=call):
+            result=reduce_findings(llm,"Explain assignments",findings,observed_units=units)
+        trace=result["reduction_trace"][0]
+        self.assertEqual(trace["raw_verification_anchor_refs"],["a.py:1"])
+        self.assertEqual(trace["raw_verification_lead_refs"],["a.py:10","a.py:11"])
+        self.assertEqual(trace["raw_verification_omitted_lead_refs"],[])
+        self.assertEqual(findings[1]["refs"],[])
+
+    def test_tight_single_file_t3_splits_once_without_losing_source(self):
+        # All source fits alone but cannot carry the relevant full hint.
+        units=[("a.py",n,f"{n} | field_{n} = '"+"x"*245+"'") for n in range(1,9)]
+        hints=[{"path":"a.py","start_line":1,"end_line":4,"node_id":"learned",
+                "summary":"Relevant description of fields: "+"observed field assignment. "*22}]
+        def run(use_hints):
+            llm=FakeOllama(max_lines=1000)
+            def call(messages,**kw):
+                self.assertTrue(fits(llm,messages[0]["content"],messages[-1]["content"],kw["num_predict"]))
+                return {"content":"Observed assignment a.py:1."}
+            with patch.object(llm,"call",side_effect=call):
+                return synthesize(llm,"Explain fields","Read code.",units,
+                                  semantic_hints=hints if use_hints else ())
+        raw=run(False); t3=run(True)
+        expected=[f"a.py:{n}" for n in range(1,9)]
+        self.assertFalse(raw["t3_context_split"])
+        self.assertTrue(t3["t3_context_split"])
+        self.assertEqual(raw["source_batches"],1)
+        self.assertEqual(t3["source_batches"],2)
+        self.assertEqual(t3["semantic_hint_nodes_used"],["learned"])
+        self.assertEqual(t3["visible_refs"],raw["visible_refs"])
+        self.assertEqual(t3["visible_refs"],expected)
+        self.assertFalse(t3["partial"])
+
+    def test_aggregate_scope_prefix_does_not_duplicate_identical_body(self):
+        llm=FakeOllama()
+        body="Both files connect worker and handler.\nSource anchors: a.py:1; b.py:1."
+        hints=[{"node_id":"repo","paths":["a.py","b.py"],
+                "summary":"Scope: 2/2 source files in repository. Scope: 2/2 source files in module. "+body},
+               {"node_id":"module","paths":["a.py","b.py"],
+                "summary":"Scope: 2/2 source files in module. "+body},
+               {"node_id":"partial","paths":["a.py","b.py"],
+                "summary":"Scope: 2/3 source files in larger. "+body}]
+        prompt,used=_aggregate_context("Explain handler",hints,{"a.py","b.py"},llm,
+                                       "Read code","Source.",180)
+        self.assertEqual(len(used),2)
+        self.assertIn("partial",used)
+        self.assertEqual(len(set(used)&{"repo","module"}),1)
+        self.assertEqual(prompt.count(body),2) # distinct coverage is not deduped
 
     def test_final_reduction_retains_contiguous_context_around_span(self):
         llm=FakeOllama()
